@@ -246,7 +246,7 @@ __simd_vf__ inline void StageV0Vf(
             Sqrt(kSumLow, kSumLow, scalarMask);
             Div(qSumLow, normOne, qSumLow, scalarMask);
             Div(kSumLow, normOne, kSumLow, scalarMask);
-            if constexpr (CompilePolicy::outputMode != OutputMode::None) {
+            if constexpr (CompilePolicy::outputRecomputeAux) {
                 DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(
                     qRstd + row, qSumLow, scalarMask);
                 DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(
@@ -264,7 +264,7 @@ __simd_vf__ inline void StageV0Vf(
             Mul(kHigh, kHigh, kScale, mask);
         } else {
             // Identity 模式仅在需要反向保存量时产生公开的 rstd=1。
-            if constexpr (CompilePolicy::outputMode != OutputMode::None) {
+            if constexpr (CompilePolicy::outputRecomputeAux) {
                 RegTensor<float> one;
                 Duplicate(one, 1.0F, scalarMask);
                 DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(
@@ -850,6 +850,105 @@ __simd_vf__ inline void StageV6Vf(
         Duplicate(zero, 0.0F, mask);
         Store128FromFp32(kBetaG + row * 128, zero, zero);
         Store128FromFp32(vBeta + row * 128, zero, zero);
+    }
+}
+
+// 单遍寄存器内 BF16 舍入版 StageV6：逐行复用寄存器内的 qg/k_g BF16 舍入值，
+// 消除中间 UB 往返、跨遍 LocalMemBar 与非 Save 模式下的无用 qg UB 写，与
+// StageV6Vf 逐位等价。
+template <typename CompilePolicy>
+__simd_vf__ inline void StageV6VfSinglePass(
+    __ubuf__ bfloat16_t *qHat, __ubuf__ bfloat16_t *kHat,
+    __ubuf__ bfloat16_t *v, __ubuf__ float *g, __ubuf__ float *gLast,
+    __ubuf__ float *betaEff, __ubuf__ bfloat16_t *qg,
+    __ubuf__ bfloat16_t *kg, __ubuf__ bfloat16_t *qgScaled,
+    __ubuf__ bfloat16_t *kBetaG, __ubuf__ bfloat16_t *vBeta,
+    uint16_t validRows, float scale)
+{
+    using Domain = ExpDomainTraits<CompilePolicy::useExp2>;
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    MaskReg packedMask = CreateMask<bfloat16_t, MaskPattern::ALL>();
+    constexpr float lower = Domain::StoredBound(ExpDomain::kV6LowerBase2);
+    constexpr float upper = Domain::StoredBound(ExpDomain::kV6UpperBase2);
+
+    RegTensor<float> lastBaseLow;
+    RegTensor<float> lastBaseHigh;
+    if (validRows > 0) {
+        LoadAlign(lastBaseLow, gLast);
+        LoadAlign(lastBaseHigh, gLast + 64);
+    }
+
+    for (uint16_t row = 0; row < validRows; ++row) {
+        RegTensor<float> gateLow;
+        RegTensor<float> gateHigh;
+        RegTensor<float> lastLow;
+        RegTensor<float> lastHigh;
+        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
+            gateLow, gateHigh, g + row * 128);
+        Sub(lastLow, lastBaseLow, gateLow, mask);
+        Sub(lastHigh, lastBaseHigh, gateHigh, mask);
+        ExpPair<CompilePolicy::useExp2>(gateLow, gateHigh, lower, upper);
+
+        {
+            RegTensor<float> qLow;
+            RegTensor<float> qHigh;
+            RegTensor<bfloat16_t> packedQ;
+            Load128AsFp32(qLow, qHigh, qHat + row * 128);
+            Mul(qLow, qLow, gateLow, mask);
+            Mul(qHigh, qHigh, gateHigh, mask);
+            CastFp32ToBf16Rint(packedQ, qLow, qHigh, mask);
+            if constexpr (CompilePolicy::outputQg) {
+                StoreAlign(qg + row * 128, packedQ, packedMask);
+            }
+            CastHalf2Float<bfloat16_t>(qLow, qHigh, packedQ, packedMask);
+            Muls(qLow, qLow, scale, mask);
+            Muls(qHigh, qHigh, scale, mask);
+            Store128FromFp32(qgScaled + row * 128, qLow, qHigh);
+        }
+
+        RegTensor<float> beta;
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(beta, betaEff + row);
+
+        {
+            RegTensor<float> kLow;
+            RegTensor<float> kHigh;
+            RegTensor<float> kPosLow;
+            RegTensor<float> kPosHigh;
+            RegTensor<bfloat16_t> packedKPos;
+            Load128AsFp32(kLow, kHigh, kHat + row * 128);
+            Mul(kPosLow, kLow, gateLow, mask);
+            Mul(kPosHigh, kHigh, gateHigh, mask);
+            CastFp32ToBf16Rint(packedKPos, kPosLow, kPosHigh, mask);
+            CastHalf2Float<bfloat16_t>(
+                kPosLow, kPosHigh, packedKPos, packedMask);
+            Mul(kPosLow, kPosLow, beta, mask);
+            Mul(kPosHigh, kPosHigh, beta, mask);
+            Store128FromFp32(kBetaG + row * 128, kPosLow, kPosHigh);
+
+            ExpPair<CompilePolicy::useExp2>(lastLow, lastHigh, lower, upper);
+            Mul(kLow, kLow, lastLow, mask);
+            Mul(kHigh, kHigh, lastHigh, mask);
+            Store128FromFp32(kg + row * 128, kLow, kHigh);
+        }
+
+        {
+            RegTensor<float> vLow;
+            RegTensor<float> vHigh;
+            Load128AsFp32(vLow, vHigh, v + row * 128);
+            Mul(vLow, vLow, beta, mask);
+            Mul(vHigh, vHigh, beta, mask);
+            Store128FromFp32(vBeta + row * 128, vLow, vHigh);
+        }
+    }
+
+    const uint16_t rhsRows = validRows > 32 ? 64 : 32;
+    if (validRows < rhsRows) {
+        RegTensor<float> zero;
+        Duplicate(zero, 0.0F, mask);
+        for (uint16_t row = validRows; row < rhsRows; ++row) {
+            Store128FromFp32(kBetaG + row * 128, zero, zero);
+            Store128FromFp32(vBeta + row * 128, zero, zero);
+        }
     }
 }
 
@@ -1500,19 +1599,35 @@ private:
         AscendC::Mutex::Unlock<PIPE_MTE2>(mutex);
 
         AscendC::Mutex::Lock<PIPE_V>(mutex);
-        AscendC::VF_CALL<Detail::StageV6Vf<CompilePolicy>>(
-            reinterpret_cast<__ubuf__ bfloat16_t *>(qg.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ bfloat16_t *>(kg.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ bfloat16_t *>(vBeta.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(gLast.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(betaEff.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ bfloat16_t *>(qg.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ bfloat16_t *>(kg.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ bfloat16_t *>(qgScaled.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ bfloat16_t *>(kBetaG.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ bfloat16_t *>(vBeta.GetPhyAddr()),
-            static_cast<uint16_t>(chunk.validRows), args_.tiling.scale);
+        if ((args_.tiling.pipelineVariant & A5OptFlags::kV6RegRound) != 0U) {
+            AscendC::VF_CALL<Detail::StageV6VfSinglePass<CompilePolicy>>(
+                reinterpret_cast<__ubuf__ bfloat16_t *>(qg.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(kg.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(vBeta.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(gLast.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(betaEff.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(qg.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(kg.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(qgScaled.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(kBetaG.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(vBeta.GetPhyAddr()),
+                static_cast<uint16_t>(chunk.validRows), args_.tiling.scale);
+        } else {
+            AscendC::VF_CALL<Detail::StageV6Vf<CompilePolicy>>(
+                reinterpret_cast<__ubuf__ bfloat16_t *>(qg.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(kg.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(vBeta.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(gLast.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(betaEff.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(qg.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(kg.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(qgScaled.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(kBetaG.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(vBeta.GetPhyAddr()),
+                static_cast<uint16_t>(chunk.validRows), args_.tiling.scale);
+        }
         AscendC::Mutex::Unlock<PIPE_V>(mutex);
 
         AscendC::GlobalTensor<bfloat16_t> kBetaRelay;

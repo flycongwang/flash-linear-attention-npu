@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -29,6 +30,16 @@ constexpr int64_t PREPARE_CHUNK_SIZE = 64;
 constexpr int64_t PREPARE_K_DIM = 128;
 constexpr int64_t PREPARE_V_DIM = 128;
 constexpr uint32_t PREPARE_MIX_BATCH_MODE = 1;
+
+bool PrepareEnvBoolDefaultTrue(const char *name)
+{
+    const char *env = std::getenv(name);
+    if (env == nullptr || env[0] == '\0') {
+        return true;
+    }
+    return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+           std::strcmp(env, "False") != 0 && std::strcmp(env, "FALSE") != 0;
+}
 
 static_assert(PREPARE_OUTPUT_MODE_NONE == CHUNK_KDA_FWD_PREPARE_OUTPUT_NONE);
 static_assert(PREPARE_OUTPUT_MODE_RECOMPUTE ==
@@ -599,6 +610,12 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
         static_cast<uint64_t>(*safeGatePtr),
         outputMode);
     const auto pipeline = PreparePipeline::Generic;
+    uint32_t pipelineVariant = static_cast<uint32_t>(pipeline);
+    if (isAscend950) {
+        if (PrepareEnvBoolDefaultTrue("FLA_KDA_PREPARE_V6_REGROUND")) {
+            pipelineVariant |= KdaPrepare::A5OptFlags::kV6RegRound;
+        }
+    }
     const uint64_t tilingKey = isAscend950 ? legacyTilingKey
         : RuntimeKey::Encode(normMode, gateMode);
 
@@ -621,7 +638,7 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     tiling.set_betaMode(betaMode);
     tiling.set_gateMode(gateMode);
     tiling.set_outputMode(outputMode);
-    tiling.set_pipelineVariant(static_cast<uint32_t>(pipeline));
+    tiling.set_pipelineVariant(pipelineVariant);
     tiling.set_useExp2(*useExp2Ptr);
 
     context->SetTilingKey(tilingKey);
