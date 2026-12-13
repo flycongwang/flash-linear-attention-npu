@@ -22,6 +22,7 @@ namespace RecurrentKda {
 constexpr uint32_t RKDA_A5_OPT_CONTIGUOUS_TASKS = 1U << 0;
 constexpr uint32_t RKDA_A5_OPT_PIPELINE = 1U << 1;
 constexpr uint32_t RKDA_A5_OPT_MERGE_STATE_WRITE = 1U << 2;
+constexpr uint32_t RKDA_A5_OPT_FUSED_GATE_VF = 1U << 3;
 
 #pragma pack(push, 8)
 struct alignas(8) RecurrentKdaTilingData {

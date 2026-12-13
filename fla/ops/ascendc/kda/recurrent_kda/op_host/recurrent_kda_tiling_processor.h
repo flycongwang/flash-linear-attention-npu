@@ -727,6 +727,9 @@ private:
             if (IsEnvBoolDefaultTrue("RKDA_A5_MERGE_STATE_WRITE")) {
                 tiling.a5OptFlags |= RecurrentKda::RKDA_A5_OPT_MERGE_STATE_WRITE;
             }
+            if (IsEnvBoolDefaultTrue("RKDA_A5_FUSED_GATE_VF")) {
+                tiling.a5OptFlags |= RecurrentKda::RKDA_A5_OPT_FUSED_GATE_VF;
+            }
         }
         tiling.vSplitNum = vSplitNum;
         uint64_t taskUnits = baseTasks * static_cast<uint64_t>(vSplitNum);

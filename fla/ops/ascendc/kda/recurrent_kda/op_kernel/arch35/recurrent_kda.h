@@ -592,6 +592,136 @@ private:
         }
     }
 
+    template <bool safeGate, bool hasDtBias>
+    __aicore__ inline void ApplyGateAndExp128Vf(__ubuf__ float *gateAddr, __ubuf__ float *aLogAddr,
+                                                __ubuf__ float *dtBiasAddr, uint16_t rowNum,
+                                                bool hasALog)
+    {
+        float lowerBoundVal = lowerBound_;
+        __VEC_SCOPE__
+        {
+            RegTensor<float> expA;
+            RegTensor<float> dt0;
+            RegTensor<float> dt1;
+            RegTensor<float> one;
+            RegTensor<float> g0;
+            RegTensor<float> g1;
+            MaskReg pregFull = CreateMask<float, MaskPattern::ALL>();
+            if (hasALog) {
+                DataCopy<float, LoadDist::DIST_BRC_B32>(expA, aLogAddr);
+                Exp(expA, expA, pregFull);
+                if constexpr (!safeGate) {
+                    Muls(expA, expA, -1.0f, pregFull);
+                }
+            } else {
+                Duplicate(expA, safeGate ? 1.0f : -1.0f);
+            }
+            if constexpr (hasDtBias) {
+                DataCopy<float, LoadDist::DIST_DINTLV_B32>(dt0, dt1, dtBiasAddr);
+            }
+            if constexpr (safeGate) {
+                Duplicate(one, 1.0f);
+            }
+            for (uint16_t row = 0; row < rowNum; ++row) {
+                __ubuf__ float *rowPtr = gateAddr + row * TWO_V_LENGTH;
+                DataCopy<float, LoadDist::DIST_DINTLV_B32>(g0, g1, rowPtr);
+                if constexpr (hasDtBias) {
+                    Add(g0, g0, dt0, pregFull);
+                    Add(g1, g1, dt1, pregFull);
+                }
+                if constexpr (safeGate) {
+                    Mul(g0, g0, expA, pregFull);
+                    Mul(g1, g1, expA, pregFull);
+                    Muls(g0, g0, -1.0f, pregFull);
+                    Muls(g1, g1, -1.0f, pregFull);
+                    Exp(g0, g0, pregFull);
+                    Exp(g1, g1, pregFull);
+                    Adds(g0, g0, 1.0f, pregFull);
+                    Adds(g1, g1, 1.0f, pregFull);
+                    Div(g0, one, g0, pregFull);
+                    Div(g1, one, g1, pregFull);
+                    Muls(g0, g0, lowerBoundVal, pregFull);
+                    Muls(g1, g1, lowerBoundVal, pregFull);
+                } else {
+                    Exp(g0, g0, pregFull);
+                    Exp(g1, g1, pregFull);
+                    Adds(g0, g0, 1.0f, pregFull);
+                    Adds(g1, g1, 1.0f, pregFull);
+                    Ln(g0, g0, pregFull);
+                    Ln(g1, g1, pregFull);
+                    Mul(g0, g0, expA, pregFull);
+                    Mul(g1, g1, expA, pregFull);
+                }
+                Exp(g0, g0, pregFull);
+                Exp(g1, g1, pregFull);
+                DataCopy<float, StoreDist::DIST_INTLV_B32>(rowPtr, g0, g1, pregFull);
+            }
+        }
+    }
+
+    __aicore__ inline void ApplyGateAndExp128(uint64_t head, int32_t seqLen)
+    {
+        LocalTensor<float> scalar = scalarBuf_.Get<float>();
+        if (hasALog_ || hasDtBias_) {
+            // Ensure prior PIPE_V consumers of broadTmpInUb/scalarBuf_ complete before MTE2 overwrites them.
+            SyncVToMte2();
+            if (hasALog_) {
+                DataCopyParams params{1, static_cast<uint16_t>(sizeof(float)), 0, 0};
+                DataCopyPadParams padParams{false, 0, 0, 0};
+                DataCopyPad(scalar, aLogGm_[head], params, padParams);
+            }
+            if (hasDtBias_) {
+                CopyVectorIn(broadTmpInUb, dtBiasGm_, head * realK_, realK_);
+            }
+            SyncMte2ToV();
+        }
+        __ubuf__ float *gateAddr = (__ubuf__ float *)gateInUb.GetPhyAddr();
+        __ubuf__ float *aLogAddr = (__ubuf__ float *)scalar.GetPhyAddr();
+        __ubuf__ float *dtBiasAddr = (__ubuf__ float *)broadTmpInUb.GetPhyAddr();
+        uint16_t rowNum = static_cast<uint16_t>(seqLen);
+        if (safeGate_) {
+            if (hasDtBias_) {
+                ApplyGateAndExp128Vf<true, true>(gateAddr, aLogAddr, dtBiasAddr, rowNum, hasALog_);
+            } else {
+                ApplyGateAndExp128Vf<true, false>(gateAddr, aLogAddr, dtBiasAddr, rowNum, hasALog_);
+            }
+        } else {
+            if (hasDtBias_) {
+                ApplyGateAndExp128Vf<false, true>(gateAddr, aLogAddr, dtBiasAddr, rowNum, hasALog_);
+            } else {
+                ApplyGateAndExp128Vf<false, false>(gateAddr, aLogAddr, dtBiasAddr, rowNum, hasALog_);
+            }
+        }
+        PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline void PrepareBetaSigmoidInUb(uint16_t rowNum)
+    {
+        __ubuf__ float *betaBase = (__ubuf__ float *)betaInUb.GetPhyAddr();
+        uint64_t betaRowStride = betaDtype_ == 0 ? FP32_NUM_PER_BLOCK : BF16_NUM_PER_BLOCK;
+        bool allowNeg = allowNegEigval_;
+        __VEC_SCOPE__
+        {
+            RegTensor<float> beta;
+            RegTensor<float> one;
+            MaskReg pregFull = CreateMask<float, MaskPattern::ALL>();
+            Duplicate(one, 1.0f);
+            for (uint16_t r = 0; r < rowNum; ++r) {
+                __ubuf__ float *betaPtr = betaBase + r * betaRowStride;
+                DataCopy<float, LoadDist::DIST_BRC_B32>(beta, betaPtr);
+                Muls(beta, beta, -1.0f, pregFull);
+                Exp(beta, beta, pregFull);
+                Adds(beta, beta, 1.0f, pregFull);
+                Div(beta, one, beta, pregFull);
+                if (allowNeg) {
+                    Muls(beta, beta, 2.0f, pregFull);
+                }
+                DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(betaPtr, beta, pregFull);
+            }
+        }
+        PipeBarrier<PIPE_V>();
+    }
+
     template <typename gateType>
     __aicore__ inline void CopyInGate(uint64_t gateOffset, int32_t seqLen)
     {
@@ -670,11 +800,16 @@ private:
         }
         Muls(qInUb, qInUb, scale_, seqLen * alignK_);
         AscendC::PipeBarrier<PIPE_V>();
-        if (useGateInKernel_) {
-            ApplyGateInKernel(head, seqLen);
+        const bool fusedGateVf = (a5OptFlags_ & RKDA_A5_OPT_FUSED_GATE_VF) != 0U;
+        if (useGateInKernel_ && fusedGateVf && alignK_ == TWO_V_LENGTH) {
+            ApplyGateAndExp128(head, seqLen);
+        } else {
+            if (useGateInKernel_) {
+                ApplyGateInKernel(head, seqLen);
+            }
+            Exp(gateInUb, gateInUb, alignK_ * seqLen);
+            AscendC::PipeBarrier<PIPE_V>();
         }
-        Exp(gateInUb, gateInUb, alignK_ * seqLen);
-        AscendC::PipeBarrier<PIPE_V>();
 
         qInQueue_.FreeTensor(qLocal);
         kInQueue_.FreeTensor(kLocal);
@@ -973,7 +1108,7 @@ private:
                                                            const LocalTensor<float> &qTensor,
                                                            LocalTensor<float> &attnTensor, uint32_t rows)
     {
-        if (useBetaSigmoid_) {
+        if (useBetaSigmoid_ && (a5OptFlags_ & RKDA_A5_OPT_FUSED_GATE_VF) == 0U) {
             if (allowNegEigval_) {
                 ProcessDeltaKQReduce128<true, true>(
                     dotTensor, vTensor, betaTensor, betaOffset, kTensor,
@@ -1175,6 +1310,8 @@ private:
         PipeBarrier<PIPE_V>();
         if (alignK_ != TWO_V_LENGTH) {
             SyncVToS();
+        } else if (useBetaSigmoid_ && (a5OptFlags_ & RKDA_A5_OPT_FUSED_GATE_VF) != 0U) {
+            PrepareBetaSigmoidInUb(static_cast<uint16_t>(seqLen));
         }
     }
 
