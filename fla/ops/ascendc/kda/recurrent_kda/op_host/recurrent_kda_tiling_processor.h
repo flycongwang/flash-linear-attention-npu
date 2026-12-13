@@ -620,6 +620,16 @@ private:
         return ge::GRAPH_SUCCESS;
     }
 
+    static bool IsEnvBoolDefaultTrue(const char *name)
+    {
+        const char *env = std::getenv(name);
+        if (env == nullptr || env[0] == '\0') {
+            return true;
+        }
+        return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+               std::strcmp(env, "False") != 0 && std::strcmp(env, "FALSE") != 0;
+    }
+
     static bool IsValidVSplitCandidate(const RecurrentKdaTilingData &tiling, uint32_t split)
     {
         if (split <= 1) {
@@ -710,6 +720,9 @@ private:
             vSplitNum = SelectA5VSplitNum(tiling, baseTasks, maxCoreNum, enableContiguous);
             if (enableContiguous) {
                 tiling.a5OptFlags |= RecurrentKda::RKDA_A5_OPT_CONTIGUOUS_TASKS;
+            }
+            if (IsEnvBoolDefaultTrue("RKDA_A5_PIPELINE_OPT")) {
+                tiling.a5OptFlags |= RecurrentKda::RKDA_A5_OPT_PIPELINE;
             }
         }
         tiling.vSplitNum = vSplitNum;

@@ -307,7 +307,14 @@ public:
             return;
         }
         bool statePrefetched = false;
+        const bool pipelineOpt = (a5OptFlags_ & RKDA_A5_OPT_PIPELINE) != 0U;
         while (hasCurrentTask) {
+            if (pipelineOpt && !statePrefetched && currentTask.vStart < currentTask.vEnd) {
+                uint32_t firstSingleV = (currentTask.vStart + vStep_ > currentTask.vEnd) ?
+                    static_cast<uint32_t>(currentTask.vEnd - currentTask.vStart) : vStep_;
+                PrefetchState(currentTask.stateSlot, currentTask.head, currentTask.vStart, firstSingleV);
+                statePrefetched = true;
+            }
             CopyInBeta(currentTask.seq0, currentTask.seq1, currentTask.head);
             statePrefetched = ProcessHead(
                 currentTask.batch, currentTask.seq0, currentTask.seq1,
@@ -320,6 +327,10 @@ public:
             currentTask = nextTask;
             hasNextTask = PrepareNextTask(taskIdx, taskEnd, taskStride, nextTask, taskValid);
             if (!taskValid) {
+                if (statePrefetched) {
+                    LocalTensor<stateType> staleState = stateInQueue_.DeQue<stateType>();
+                    stateInQueue_.FreeTensor(staleState);
+                }
                 ReleaseEvents();
                 return;
             }
@@ -585,8 +596,11 @@ private:
     __aicore__ inline void CopyInGate(uint64_t gateOffset, int32_t seqLen)
     {
         LocalTensor<gateType> gateLocal = gateInQueue_.AllocTensor<gateType>();
-        Duplicate<gateType>(gateLocal, static_cast<gateType>(0), alignK_ * static_cast<uint32_t>(seqLen));
-        SyncVToMte2();
+        const bool pipelineOpt = (a5OptFlags_ & RKDA_A5_OPT_PIPELINE) != 0U;
+        if (!(pipelineOpt && realK_ == alignK_)) {
+            Duplicate<gateType>(gateLocal, static_cast<gateType>(0), alignK_ * static_cast<uint32_t>(seqLen));
+            SyncVToMte2();
+        }
         DataCopyExtParams gateInParams{static_cast<uint16_t>(seqLen),
                                        static_cast<uint32_t>(realK_ * sizeof(gateType)),
                                        static_cast<uint32_t>((NV_ - 1) * realK_ * sizeof(gateType)), 0, 0};
@@ -1255,7 +1269,8 @@ private:
                     beta_ = LoadBeta(betaOffset);
                 }
                 Compute(curSingleV, curQKOffset, curVOffset, betaOffset);
-                if (attnOutBufferNum_ == BUFFER_NUM) {
+                const bool pipelineOpt = (a5OptFlags_ & RKDA_A5_OPT_PIPELINE) != 0U;
+                if (pipelineOpt || attnOutBufferNum_ == BUFFER_NUM) {
                     CopyOutAttn(attnOffset, curSingleV);
                 } else {
                     if (hasPendingAttn) {
@@ -1265,7 +1280,7 @@ private:
                     hasPendingAttn = true;
                 }
                 if (shouldStoreState_) {
-                    if (stateOutBufferNum_ == BUFFER_NUM) {
+                    if (pipelineOpt || stateOutBufferNum_ == BUFFER_NUM) {
                         CopyOutState(curStateOutSlot, head_i, v_i, curSingleV);
                     } else {
                         if (hasPendingState) {

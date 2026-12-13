@@ -20,6 +20,7 @@
 namespace RecurrentKda {
 
 constexpr uint32_t RKDA_A5_OPT_CONTIGUOUS_TASKS = 1U << 0;
+constexpr uint32_t RKDA_A5_OPT_PIPELINE = 1U << 1;
 
 #pragma pack(push, 8)
 struct alignas(8) RecurrentKdaTilingData {
