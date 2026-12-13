@@ -120,6 +120,7 @@ namespace A5OptFlags {
 // 高位 bit 留给正交的 A5 优化开关，低 8 bit 保持给流水线变体编号，
 // 不改变 PrepareTilingWire 的 72 字节线协议。
 constexpr uint32_t kV6RegRound = 1U << 8;
+constexpr uint32_t kV6DirectL1 = 1U << 9;
 } // namespace A5OptFlags
 
 namespace Shape {

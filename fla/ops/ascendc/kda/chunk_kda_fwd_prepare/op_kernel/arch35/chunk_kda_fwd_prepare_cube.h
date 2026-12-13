@@ -629,39 +629,49 @@ private:
             static_cast<uint8_t>(9 + localHead); // 9..12
         const uint32_t l0cLane = localHead * 64 * 1024;
 
-        AscendC::GlobalTensor<bfloat16_t> kBetaRelay;
-        AscendC::GlobalTensor<bfloat16_t> vBetaRelay;
-        kBetaRelay.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
-            args_.workspace + slot + Workspace::kPayload +
-            Workspace::kKBetaG));
-        vBetaRelay.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
-            args_.workspace + slot + Workspace::kPayload +
-            Workspace::kVBeta));
+        const bool v6DirectL1 =
+            (args_.tiling.pipelineVariant & A5OptFlags::kV6DirectL1) != 0U;
 
         auto akkL1 = resource_.l1Buf.template GetBufferByByte<bfloat16_t>(
             L1::kAkk + localHead * L1::kAkkStride);
-        auto kBetaL1 =
-            resource_.l1Buf.template GetBufferByByte<bfloat16_t>(lane);
+        auto kBetaL1 = resource_.l1Buf.template GetBufferByByte<bfloat16_t>(
+            v6DirectL1 ? (L1::kRhsLane[localHead] + L1::kRhsKBetaG) : lane);
         auto vBetaL1 = resource_.l1Buf.template GetBufferByByte<bfloat16_t>(
-            lane + Shape::kBf16MatrixBytes);
+            v6DirectL1 ? (L1::kRhsLane[localHead] + L1::kRhsVBeta)
+                       : (lane + Shape::kBf16MatrixBytes));
 
-        // 两个 RHS 平面各搬一次；它们在 L1 中保持独立平面，不拼成
-        // [M,256]，也不在 L1 内移动。
-        AscendC::Mutex::Lock<PIPE_MTE2>(l1Mutex);
-        AscendC::Nd2NzParams rhsCopy{};
-        rhsCopy.ndNum = 1;
-        rhsCopy.nValue = m;
-        rhsCopy.dValue = Shape::kHeadDim;
-        rhsCopy.srcDValue = Shape::kHeadDim;
-        rhsCopy.srcNdMatrixStride = 0;
-        rhsCopy.dstNzNStride = 1;
-        rhsCopy.dstNzC0Stride = m;
-        rhsCopy.dstNzMatrixStride = 0;
-        // 两个 RHS 均固定为 BF16，第二平面按一个完整 BF16
-        // 矩阵的字节数偏移。
-        AscendC::DataCopy(kBetaL1, kBetaRelay, rhsCopy);
-        AscendC::DataCopy(vBetaL1, vBetaRelay, rhsCopy);
-        AscendC::Mutex::Unlock<PIPE_MTE2>(l1Mutex);
+        if (v6DirectL1) {
+            // ready 由 MTE2 消费，转交给 MTE1 后再读取 AIV 直写到 kRhsLane 的 NZ 数据。
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
+        } else {
+            AscendC::GlobalTensor<bfloat16_t> kBetaRelay;
+            AscendC::GlobalTensor<bfloat16_t> vBetaRelay;
+            kBetaRelay.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
+                args_.workspace + slot + Workspace::kPayload +
+                Workspace::kKBetaG));
+            vBetaRelay.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
+                args_.workspace + slot + Workspace::kPayload +
+                Workspace::kVBeta));
+
+            // 两个 RHS 平面各搬一次；它们在 L1 中保持独立平面，不拼成
+            // [M,256]，也不在 L1 内移动。
+            AscendC::Mutex::Lock<PIPE_MTE2>(l1Mutex);
+            AscendC::Nd2NzParams rhsCopy{};
+            rhsCopy.ndNum = 1;
+            rhsCopy.nValue = m;
+            rhsCopy.dValue = Shape::kHeadDim;
+            rhsCopy.srcDValue = Shape::kHeadDim;
+            rhsCopy.srcNdMatrixStride = 0;
+            rhsCopy.dstNzNStride = 1;
+            rhsCopy.dstNzC0Stride = m;
+            rhsCopy.dstNzMatrixStride = 0;
+            // 两个 RHS 均固定为 BF16，第二平面按一个完整 BF16
+            // 矩阵的字节数偏移。
+            AscendC::DataCopy(kBetaL1, kBetaRelay, rhsCopy);
+            AscendC::DataCopy(vBetaL1, vBetaRelay, rhsCopy);
+            AscendC::Mutex::Unlock<PIPE_MTE2>(l1Mutex);
+        }
 
         auto akkL0 = resource_.l0ABuf.template GetBufferByByte<bfloat16_t>(0);
         auto kBetaL0 =

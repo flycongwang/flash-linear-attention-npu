@@ -1171,9 +1171,8 @@ private:
                 }
                 const uint32_t valueHead = groupBegin + localHead;
                 // 同理：StageV6 的装载+VF 与上一组 C4/C5 重叠。
-                StageV6(chunk, valueHead, localHead, localSlot);
-                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(
-                    kAivToAicPayloadReadyFlagId[localSlot]);
+                StageV6(chunk, valueHead, localHead, localSlot,
+                        kAivToAicPayloadReadyFlagId[localSlot]);
             }
             groupBegin += activeHeads;
         }
@@ -1544,7 +1543,8 @@ private:
     __aicore__ inline void StageV6(const ChunkRange &chunk,
                                     uint32_t valueHead,
                                     uint32_t localHead,
-                                    uint32_t localSlot)
+                                    uint32_t localSlot,
+                                    uint16_t payloadReadyFlagId)
     {
         const uint8_t mutex = static_cast<uint8_t>(localSlot); // slot0=0，slot1=1
         const uint32_t computeSlot = Arch35Ub::kComputeSlotBase[localSlot];
@@ -1630,6 +1630,41 @@ private:
         }
         AscendC::Mutex::Unlock<PIPE_V>(mutex);
 
+        const bool v6DirectL1 =
+            (args_.tiling.pipelineVariant & A5OptFlags::kV6DirectL1) != 0U;
+        const uint32_t rhsRows = chunk.validRows > 32 ? 64 : 32;
+        const uint64_t out = HeadTensorOffset(
+            args_.tiling, chunk, valueHead, Shape::kHeadDim);
+        if (v6DirectL1) {
+            // 直写每 head 专属的 L1::kRhsLane[localHead]（与 C2/C4/C5 完全不相交；
+            // 上一组 C7 MTE1 完成已在 StageV0 的 slotReusable wait 中保证）。
+            // 先完成 UB->L1 并立即发布 ready，让 AIC C7 与 qgScaled/kg 的 GM 写回并行；
+            // 最后在 PIPE_MTE3 上消费 C4 的 payloadRepurpose 信用，保持 1:1 平衡。
+            const uint32_t rhsLane = L1::kRhsLane[localHead];
+            AscendC::Mutex::Lock<PIPE_MTE3>(mutex);
+            CopyScoreNdToL1(
+                resource_.l1Buf.template GetBufferByByte<bfloat16_t>(
+                    rhsLane + L1::kRhsKBetaG),
+                kBetaG, static_cast<uint16_t>(rhsRows));
+            CopyScoreNdToL1(
+                resource_.l1Buf.template GetBufferByByte<bfloat16_t>(
+                    rhsLane + L1::kRhsVBeta),
+                vBeta, static_cast<uint16_t>(rhsRows));
+            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(payloadReadyFlagId);
+            if constexpr (CompilePolicy::outputMode == OutputMode::Save) {
+                AscendC::DataCopy(qgGm_[out], qg,
+                    chunk.validRows * Shape::kHeadDim);
+            }
+            AscendC::DataCopy(qgScaledGm_[out], qgScaled,
+                chunk.validRows * Shape::kHeadDim);
+            AscendC::DataCopy(kgGm_[out], kg,
+                chunk.validRows * Shape::kHeadDim);
+            AscendC::Mutex::Unlock<PIPE_MTE3>(mutex);
+            AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(
+                kAicToAivPayloadRepurposeFlagId[localSlot]);
+            return;
+        }
+
         AscendC::GlobalTensor<bfloat16_t> kBetaRelay;
         AscendC::GlobalTensor<bfloat16_t> vBetaRelay;
         kBetaRelay.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
@@ -1638,15 +1673,12 @@ private:
         vBetaRelay.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
             args_.workspace + slot + Workspace::kPayload +
             Workspace::kVBeta));
-        const uint32_t rhsRows = chunk.validRows > 32 ? 64 : 32;
         // 等 C4 读完 payload（B/X0/negX1/Akk）再原址换义。wait 只需
         // 保护下面的 MTE3 写，故放在这里而不是 stage 入口：
         // 装载+VF 得以与上一组 C4/C5 重叠。
         AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(
             kAicToAivPayloadRepurposeFlagId[localSlot]);
         AscendC::Mutex::Lock<PIPE_MTE3>(mutex);
-        const uint64_t out = HeadTensorOffset(
-            args_.tiling, chunk, valueHead, Shape::kHeadDim);
         if constexpr (CompilePolicy::outputMode == OutputMode::Save) {
             AscendC::DataCopy(qgGm_[out], qg,
                 chunk.validRows * Shape::kHeadDim);
@@ -1660,6 +1692,7 @@ private:
         AscendC::DataCopy(vBetaRelay, vBeta,
             rhsRows * Shape::kValueDim);
         AscendC::Mutex::Unlock<PIPE_MTE3>(mutex);
+        AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(payloadReadyFlagId);
     }
 
     PrepareKernelArgs args_{};

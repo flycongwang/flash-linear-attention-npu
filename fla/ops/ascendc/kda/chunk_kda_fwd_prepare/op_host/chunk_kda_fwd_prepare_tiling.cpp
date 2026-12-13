@@ -615,6 +615,9 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
         if (PrepareEnvBoolDefaultTrue("FLA_KDA_PREPARE_V6_REGROUND")) {
             pipelineVariant |= KdaPrepare::A5OptFlags::kV6RegRound;
         }
+        if (PrepareEnvBoolDefaultTrue("FLA_KDA_PREPARE_V6_DIRECT_L1")) {
+            pipelineVariant |= KdaPrepare::A5OptFlags::kV6DirectL1;
+        }
     }
     const uint64_t tilingKey = isAscend950 ? legacyTilingKey
         : RuntimeKey::Encode(normMode, gateMode);
