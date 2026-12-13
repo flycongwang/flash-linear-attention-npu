@@ -88,6 +88,9 @@ constexpr uint32_t FWD_H_H_READY_FLAG = 6;
 constexpr uint32_t FWD_H_ROUND_DONE_FLAG = 8;
 constexpr uint32_t FWD_H_ROUND_ACK_FLAG = 8;
 
+// A5 优化特性开关位定义（与 host tiling 环境变量一一对应，非 A5 固定为 0）
+constexpr uint32_t FWD_H_A5_OPT_HOIST_GK_EXP = 1U << 0;
+
 struct FwdHSequenceSpan {
     uint32_t sequence = 0;
     uint32_t physicalBatch = 0;
@@ -175,6 +178,7 @@ struct FwdHRuntimeTiling {
     uint64_t gatedTilingOffset = 0;
     uint64_t gatedNumSeqOffset = 0;
     uint64_t gatedNumChunksOffset = 0;
+    uint32_t a5OptFlags = 0;
 };
 
 struct FwdHKernelArgs {

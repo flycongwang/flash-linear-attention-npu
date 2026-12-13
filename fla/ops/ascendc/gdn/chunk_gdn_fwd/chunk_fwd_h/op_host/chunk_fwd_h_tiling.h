@@ -48,6 +48,8 @@ TILING_DATA_FIELD_DEF_ARR(int64_t, 32, coreTaskBounds);
 TILING_DATA_FIELD_DEF(int64_t, gatedTilingOffset);
 TILING_DATA_FIELD_DEF(int64_t, gatedNumSeqOffset);
 TILING_DATA_FIELD_DEF(int64_t, gatedNumChunksOffset);
+// A5 优化特性开关位图（非 A5 固定 0；支持环境变量按位关停做同二进制 A/B）
+TILING_DATA_FIELD_DEF(int64_t, a5OptFlags);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(ChunkFwdH, ChunkFwdHTilingData)

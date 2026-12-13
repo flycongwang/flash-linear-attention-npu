@@ -201,6 +201,7 @@ __global__ __aicore__ void chunk_fwd_h(
     args.tiling.gatedTilingOffset = static_cast<uint64_t>(tilingData->gatedTilingOffset);
     args.tiling.gatedNumSeqOffset = static_cast<uint64_t>(tilingData->gatedNumSeqOffset);
     args.tiling.gatedNumChunksOffset = static_cast<uint64_t>(tilingData->gatedNumChunksOffset);
+    args.tiling.a5OptFlags = static_cast<uint32_t>(tilingData->a5OptFlags);
     using Traits = GDN::FwdHKernelTraits<
         D_T_G, V_DIM, USE_GK, USE_EXP2, STATE_FP32, STATE_V_FIRST, STORE_FINAL, DENSE_T16>;
     GDN::RunFwdHTyped<typename Traits::GateT, typename Traits::CompilePolicy,

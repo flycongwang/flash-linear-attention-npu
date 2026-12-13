@@ -13,6 +13,8 @@
  */
 
 #include "chunk_fwd_h_tiling.h"
+#include <cstdlib>
+#include <cstring>
 #include <register/op_impl_registry.h>
 #include "tiling_base/data_copy_transpose_tiling.h"
 #include "tiling_base/tiling_templates_registry.h"
@@ -20,6 +22,16 @@
 #include "chunk_fwd_h_tiling_processor.h"
 
 namespace optiling {
+
+static bool ChunkFwdHEnvBoolDefaultTrue(const char *name)
+{
+    const char *env = std::getenv(name);
+    if (env == nullptr || env[0] == '\0') {
+        return true;
+    }
+    return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+           std::strcmp(env, "False") != 0 && std::strcmp(env, "FALSE") != 0;
+}
 
 static bool ChunkFwdHDtypeToTemplateToken(ge::DataType dtype, uint64_t &token)
 {
@@ -259,6 +271,15 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     tiling.set_gatedTilingOffset(plainTiling.gatedTilingOffset);
     tiling.set_gatedNumSeqOffset(plainTiling.gatedNumSeqOffset);
     tiling.set_gatedNumChunksOffset(plainTiling.gatedNumChunksOffset);
+    int64_t a5OptFlags = 0;
+    if (ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510) {
+        if (ChunkFwdHEnvBoolDefaultTrue("FLA_KDA_FWDH_HOIST_GK_EXP")) {
+            a5OptFlags |= CHUNK_FWD_H_A5_OPT_HOIST_GK_EXP;
+        }
+    }
+    tiling.set_a5OptFlags(a5OptFlags);
+    OP_LOGD(context->GetNodeName(), "a5OptFlags: 0x%lx",
+            static_cast<unsigned long>(a5OptFlags));
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
 

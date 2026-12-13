@@ -23,6 +23,8 @@
 // P1 均衡分区 per-core 边界表容量：覆盖全部已知平台核数上限（A5 Server 32）；
 // 超容量回退均分（coreBoundCount=0），无正确性影响。
 constexpr int64_t CHUNK_FWD_H_MAX_CORE_BOUNDS = 32;
+// A5 优化特性开关位（与 chunk_fwd_h_policy.h 中 FWD_H_A5_OPT_* 保持同步）
+constexpr int64_t CHUNK_FWD_H_A5_OPT_HOIST_GK_EXP = 1LL << 0;
 
 struct ChunkFwdHPlainTilingData {
     int64_t batch;
@@ -50,6 +52,7 @@ struct ChunkFwdHPlainTilingData {
     int64_t gatedTilingOffset;
     int64_t gatedNumSeqOffset;
     int64_t gatedNumChunksOffset;
+    int64_t a5OptFlags;
 };
 
 #endif // CHUNK_FWD_H_STRUCT_H

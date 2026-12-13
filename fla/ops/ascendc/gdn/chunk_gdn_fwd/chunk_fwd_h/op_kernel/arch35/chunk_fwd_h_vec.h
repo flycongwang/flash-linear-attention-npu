@@ -224,7 +224,7 @@ __simd_vf__ inline void FwdHStage1Arch35Vf(__ubuf__ bfloat16_t *uAndVNew,
 }
 
 template <bool STATE_FP32, bool SCALAR_G, bool STATE_V_FIRST, bool WRITE_H,
-          bool ZERO_STATE, bool USE_EXP2, typename GateT>
+          bool ZERO_STATE, bool USE_EXP2, typename GateT, bool HOIST_GK_EXP = false>
 __simd_vf__ inline void FwdHStage3Arch35Vf(__ubuf__ bfloat16_t *stateBf16,
                                            __ubuf__ float *stateFp32,
                                            __ubuf__ float *d,
@@ -247,6 +247,7 @@ __simd_vf__ inline void FwdHStage3Arch35Vf(__ubuf__ bfloat16_t *stateBf16,
     RegTensor<float> d1;
     RegTensor<float> gate0;
     RegTensor<float> gate1;
+    __ubuf__ float *decayedGk = reinterpret_cast<__ubuf__ float *>(gkLast);
 
     if constexpr (SCALAR_G) {
         LoadIn<float, true>(gate0, alpha);
@@ -265,6 +266,20 @@ __simd_vf__ inline void FwdHStage3Arch35Vf(__ubuf__ bfloat16_t *stateBf16,
         }
         Exp(gate0, gate0, mask32);
         Exp(gate1, gate1, mask32);
+    } else if constexpr (HOIST_GK_EXP) {
+        // K-first 布局下 gkLast 仅 128 元素：在行循环外以 2 条向量 Exp 一次性算完
+        // E(gkLast[0..127]) 并原地回写 512B GateSlot，将 128 次逐行向量 Exp 降为 2 次（严格位级一致）。
+        FwdHLoadGateVector<GateT>(gate0, gkLast, mask32);
+        FwdHLoadGateVector<GateT>(gate1, gkLast + 64, mask32);
+        if constexpr (USE_EXP2) {
+            Muls(gate0, gate0, FWD_H_LN2, mask32);
+            Muls(gate1, gate1, FWD_H_LN2, mask32);
+        }
+        Exp(gate0, gate0, mask32);
+        Exp(gate1, gate1, mask32);
+        FwdHStoreGateVector(decayedGk, gate0, mask32);
+        FwdHStoreGateVector(decayedGk + 64, gate1, mask32);
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     }
 
     #pragma unroll 2
@@ -284,8 +299,10 @@ __simd_vf__ inline void FwdHStage3Arch35Vf(__ubuf__ bfloat16_t *stateBf16,
             }
             FwdHLoadFloatPair(d0, d1, d + fp32Offset);
 
-            if constexpr (!SCALAR_G) {
-                if constexpr (!STATE_V_FIRST) {
+            if constexpr (!SCALAR_G && !STATE_V_FIRST) {
+                if constexpr (HOIST_GK_EXP) {
+                    LoadAlign<float, LoadDist::DIST_BRC_B32>(gate0, decayedGk + row);
+                } else {
                     FwdHLoadScalar<GateT>(gate0, gkLast + row, mask16, mask32);
                     if constexpr (USE_EXP2) {
                         Muls(gate0, gate0, FWD_H_LN2, mask32);
@@ -294,8 +311,13 @@ __simd_vf__ inline void FwdHStage3Arch35Vf(__ubuf__ bfloat16_t *stateBf16,
                     Adds(gate1, gate0, 0.0f, mask32);
                 }
             }
-            Mul(state0, state0, gate0, mask32);
-            Mul(state1, state1, gate1, mask32);
+            if constexpr (!SCALAR_G && !STATE_V_FIRST && HOIST_GK_EXP) {
+                Mul(state0, state0, gate0, mask32);
+                Mul(state1, state1, gate0, mask32);
+            } else {
+                Mul(state0, state0, gate0, mask32);
+                Mul(state1, state1, gate1, mask32);
+            }
             Add(state0, state0, d0, mask32);
             Add(state1, state1, d1, mask32);
 
@@ -892,6 +914,24 @@ private:
                 reinterpret_cast<__ubuf__ float *>(StateFp32(stateSlot).GetPhyAddr()), d,
                 reinterpret_cast<__ubuf__ GateT *>(GateSlot(gateSlot).GetPhyAddr()),
                 reinterpret_cast<__ubuf__ float *>(AlphaSlot(gateSlot).GetPhyAddr()), hNext);
+        } else if constexpr (!STATE_V_FIRST) {
+            if ((args_.tiling.a5OptFlags & FWD_H_A5_OPT_HOIST_GK_EXP) != 0) {
+                AscendC::VF_CALL<FwdHStage3Arch35Vf<CompilePolicy::STATE_FP32, false, STATE_V_FIRST,
+                                                    WRITE_H, ZERO_INIT, CompilePolicy::USE_EXP2,
+                                                    GateT, true>>(
+                    reinterpret_cast<__ubuf__ bfloat16_t *>(StateBf16Slot(slot).GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(StateFp32(stateSlot).GetPhyAddr()), d,
+                    reinterpret_cast<__ubuf__ GateT *>(GateSlot(gateSlot).GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(AlphaSlot(gateSlot).GetPhyAddr()), hNext);
+            } else {
+                AscendC::VF_CALL<FwdHStage3Arch35Vf<CompilePolicy::STATE_FP32, false, STATE_V_FIRST,
+                                                    WRITE_H, ZERO_INIT, CompilePolicy::USE_EXP2,
+                                                    GateT, false>>(
+                    reinterpret_cast<__ubuf__ bfloat16_t *>(StateBf16Slot(slot).GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(StateFp32(stateSlot).GetPhyAddr()), d,
+                    reinterpret_cast<__ubuf__ GateT *>(GateSlot(gateSlot).GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(AlphaSlot(gateSlot).GetPhyAddr()), hNext);
+            }
         } else {
             AscendC::VF_CALL<FwdHStage3Arch35Vf<CompilePolicy::STATE_FP32, false, STATE_V_FIRST,
                                                 WRITE_H, ZERO_INIT, CompilePolicy::USE_EXP2, GateT>>(
