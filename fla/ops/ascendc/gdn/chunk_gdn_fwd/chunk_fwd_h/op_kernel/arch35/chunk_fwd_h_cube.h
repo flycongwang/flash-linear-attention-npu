@@ -503,7 +503,8 @@ private:
     }
 
     __aicore__ inline void LoadRight(
-        const FwdHChunkSpan &chunk, const FwdHHeadBinding &head, uint32_t hSlot)
+        const FwdHWorkUnit &unit, const FwdHChunkSpan &chunk,
+        const FwdHHeadBinding &head, uint32_t hSlot)
     {
         // Stage2 搬运：等待本 head 的 Stage1 MTE3 后，从 GM ND 搬入当前 H/right L1 槽。
         AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(
@@ -513,9 +514,25 @@ private:
             ClearL1(L1HRight(hSlot), FWD_H_L1_KG_SLOT_BYTES);
         }
         AscendC::GlobalTensor<bfloat16_t> gmRight;
-        const uint64_t offset = args_.tiling.vUpdateWorkspaceOffset / sizeof(bfloat16_t) +
-            FwdHCoreSlotOffset(coreIdx_, head.roundHead, FWD_H_CHUNK * FWD_H_V);
-        gmRight.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args_.workspace) + offset);
+        if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK) {
+            if ((args_.tiling.a5OptFlags & FWD_H_A5_OPT_REUSE_VNEW) != 0) {
+                const uint64_t vNewOffset = FwdHInputOffset(
+                    args_.tiling, unit.sequence.physicalBatch, head.hv,
+                    chunk.tokenBegin, FWD_H_V);
+                gmRight.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ bfloat16_t *>(args_.vNew) + vNewOffset);
+            } else {
+                const uint64_t offset = args_.tiling.vUpdateWorkspaceOffset / sizeof(bfloat16_t) +
+                    FwdHCoreSlotOffset(coreIdx_, head.roundHead, FWD_H_CHUNK * FWD_H_V);
+                gmRight.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ bfloat16_t *>(args_.workspace) + offset);
+            }
+        } else {
+            const uint64_t offset = args_.tiling.vUpdateWorkspaceOffset / sizeof(bfloat16_t) +
+                FwdHCoreSlotOffset(coreIdx_, head.roundHead, FWD_H_CHUNK * FWD_H_V);
+            gmRight.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t *>(args_.workspace) + offset);
+        }
         if constexpr (!STATE_V_FIRST) {
             auto gmLayout = tla::MakeLayout<bfloat16_t, LayoutRightS2>(chunk.validTokens, FWD_H_V);
             auto tensorGm = tla::MakeTensor(gmRight, gmLayout, Catlass::Arch::PositionGM{});
@@ -639,7 +656,7 @@ private:
         }
         for (uint32_t roundHead = 0; roundHead < unit.headRound.activeHeadCount; ++roundHead) {
             const FwdHHeadBinding &head = unit.headRound.heads[roundHead];
-            LoadRight(chunk, head, head.roundHead);
+            LoadRight(unit, chunk, head, head.roundHead);
             if (roundHead > 0) {
                 const FwdHHeadBinding &previous = unit.headRound.heads[roundHead - 1];
                 const FwdHKgBinding binding =
@@ -693,7 +710,7 @@ private:
                 continue;
             }
 
-            LoadRight(chunk, head, 0);
+            LoadRight(unit, chunk, head, 0);
             if (!chunk.last) {
                 const FwdHChunkSpan next = FwdHBuildChunk(unit.sequence, chunkId + 1);
                 const uint32_t nextParity = parity ^ 1U;

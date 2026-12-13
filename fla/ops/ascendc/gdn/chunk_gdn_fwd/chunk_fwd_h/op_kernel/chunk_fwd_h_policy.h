@@ -90,6 +90,7 @@ constexpr uint32_t FWD_H_ROUND_ACK_FLAG = 8;
 
 // A5 优化特性开关位定义（与 host tiling 环境变量一一对应，非 A5 固定为 0）
 constexpr uint32_t FWD_H_A5_OPT_HOIST_GK_EXP = 1U << 0;
+constexpr uint32_t FWD_H_A5_OPT_REUSE_VNEW = 1U << 1;
 
 struct FwdHSequenceSpan {
     uint32_t sequence = 0;

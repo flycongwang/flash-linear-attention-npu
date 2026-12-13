@@ -276,6 +276,9 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
         if (ChunkFwdHEnvBoolDefaultTrue("FLA_KDA_FWDH_HOIST_GK_EXP")) {
             a5OptFlags |= CHUNK_FWD_H_A5_OPT_HOIST_GK_EXP;
         }
+        if (ChunkFwdHEnvBoolDefaultTrue("FLA_KDA_FWDH_REUSE_VNEW")) {
+            a5OptFlags |= CHUNK_FWD_H_A5_OPT_REUSE_VNEW;
+        }
     }
     tiling.set_a5OptFlags(a5OptFlags);
     OP_LOGD(context->GetNodeName(), "a5OptFlags: 0x%lx",

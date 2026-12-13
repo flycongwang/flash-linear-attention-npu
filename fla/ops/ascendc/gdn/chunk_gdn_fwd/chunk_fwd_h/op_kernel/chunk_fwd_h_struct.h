@@ -25,6 +25,7 @@
 constexpr int64_t CHUNK_FWD_H_MAX_CORE_BOUNDS = 32;
 // A5 优化特性开关位（与 chunk_fwd_h_policy.h 中 FWD_H_A5_OPT_* 保持同步）
 constexpr int64_t CHUNK_FWD_H_A5_OPT_HOIST_GK_EXP = 1LL << 0;
+constexpr int64_t CHUNK_FWD_H_A5_OPT_REUSE_VNEW = 1LL << 1;
 
 struct ChunkFwdHPlainTilingData {
     int64_t batch;

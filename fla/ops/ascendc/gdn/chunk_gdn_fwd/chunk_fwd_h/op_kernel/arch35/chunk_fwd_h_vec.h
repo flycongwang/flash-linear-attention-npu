@@ -658,6 +658,12 @@ private:
         }
     }
 
+    __aicore__ inline bool ReuseVNewAsRight() const
+    {
+        return CompilePolicy::GATE_MODE == FwdHGateMode::KEY_GK &&
+               ((args_.tiling.a5OptFlags & FWD_H_A5_OPT_REUSE_VNEW) != 0);
+    }
+
     // 保留 leaf stage 调用边界，使各 stage 的临时标量对象复用同一栈区。
     template <bool HAS_P, bool WRITE_RIGHT, bool ZERO_STATE, bool SEPARATE_INPUT>
     __aicore__ inline void ConsumeStage1Head(
@@ -696,6 +702,13 @@ private:
                 reinterpret_cast<__ubuf__ bfloat16_t *>(WorkBf16Slot(inputSlot).GetPhyAddr()), p,
                 reinterpret_cast<__ubuf__ float *>(GateScaleSlot(inputSlot).GetPhyAddr()), right, state,
                 static_cast<uint16_t>(chunk.validTokens));
+        } else if (ReuseVNewAsRight()) {
+            // KEY_GK 下 right 与 V_new 数学恒等：跳过冗余二次 BF16 cast 与 RightSlot 写回，
+            // AIC Stage2 直接从公开 args_.vNew 读取，同时解除 head 0 的 RIGHT_READY 推迟。
+            AscendC::VF_CALL<FwdHStage1Arch35Vf<HAS_P, false, false, ZERO_STATE, PType>>(
+                reinterpret_cast<__ubuf__ bfloat16_t *>(WorkBf16Slot(inputSlot).GetPhyAddr()), p,
+                reinterpret_cast<__ubuf__ float *>(GateScaleSlot(inputSlot).GetPhyAddr()), right, state,
+                static_cast<uint16_t>(chunk.validTokens));
         } else {
             AscendC::VF_CALL<FwdHStage1Arch35Vf<HAS_P, false, WRITE_RIGHT, ZERO_STATE, PType>>(
                 reinterpret_cast<__ubuf__ bfloat16_t *>(WorkBf16Slot(inputSlot).GetPhyAddr()), p,
@@ -724,12 +737,18 @@ private:
         AscendC::DataCopy(vNew[UOffset(unit, chunk, head)], WorkBf16Slot(inputSlot),
                           chunk.validTokens * FWD_H_V);
         if constexpr (WRITE_RIGHT) {
-            const uint64_t rightOffset = FwdHCoreSlotOffset(coreIdx_, head.roundHead,
-                                                            FWD_H_CHUNK * FWD_H_V);
-            AscendC::DataCopy(rightGm[rightOffset], RightSlot(slot), chunk.validTokens * FWD_H_V);
-            if constexpr (!CompilePolicy::STATE_FP32) {
+            if (ReuseVNewAsRight()) {
+                // V_new 从独立 WorkBf16Slot 写回，不占 [0,64) KiB P/D 槽，可立即向 AIC 发布 READY。
                 AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(
                     FwdHAivLocalFlag(FWD_H_RIGHT_READY_FLAG, head.localSlot));
+            } else {
+                const uint64_t rightOffset = FwdHCoreSlotOffset(coreIdx_, head.roundHead,
+                                                                FWD_H_CHUNK * FWD_H_V);
+                AscendC::DataCopy(rightGm[rightOffset], RightSlot(slot), chunk.validTokens * FWD_H_V);
+                if constexpr (!CompilePolicy::STATE_FP32) {
+                    AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(
+                        FwdHAivLocalFlag(FWD_H_RIGHT_READY_FLAG, head.localSlot));
+                }
             }
         }
         if constexpr (!CompilePolicy::STATE_FP32) {
@@ -802,7 +821,7 @@ private:
                 DispatchStage1<true>(unit, chunk, head, coreHeadId,
                                      hasP, writeRight, zeroState);
             }
-            if (writeRight) {
+            if (writeRight && !ReuseVNewAsRight()) {
                 // 两个 head 的 right 共用数据槽高半区。等最后一次 MTE3 读取完成后，
                 // 再按逻辑 slot 发布原有 ready，防止首个 D 提前覆盖第二个 right。
                 for (uint32_t coreHeadId = 0; coreHeadId < localHeads; ++coreHeadId) {
