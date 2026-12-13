@@ -24,6 +24,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 
@@ -593,6 +595,8 @@ private:
         tiling.cuSeqlensDtype = ctx_.cuSeqlensDtype == ge::DT_INT32 ? 0 : 1;
         tiling.ssmStateIndicesDtype = ctx_.ssmStateIndicesDtype == ge::DT_INT32 ? 0 : 1;
         tiling.acceptedTokensDtype = ctx_.acceptedTokensDtype == ge::DT_INT32 ? 0 : 1;
+        tiling.vSplitNum = 1;
+        tiling.a5OptFlags = 0;
     }
 
     ge::graphStatus CheckShapeValueRangeAndRule(const RecurrentKdaTilingData &tiling) const
@@ -616,13 +620,100 @@ private:
         return ge::GRAPH_SUCCESS;
     }
 
+    static bool IsValidVSplitCandidate(const RecurrentKdaTilingData &tiling, uint32_t split)
+    {
+        if (split <= 1) {
+            return true;
+        }
+        constexpr uint32_t kMinVShard = 16U;
+        if (tiling.dv == 0 || tiling.dv % (kMinVShard * split) != 0) {
+            return false;
+        }
+        const uint32_t vShard = tiling.dv / split;
+        if (tiling.valueTokenStride < vShard) {
+            return false;
+        }
+        const uint64_t gapBytes = (tiling.valueTokenStride - vShard) * sizeof(uint16_t);
+        return gapBytes <= std::numeric_limits<uint32_t>::max();
+    }
+
+    uint32_t SelectA5VSplitNum(const RecurrentKdaTilingData &tiling, uint64_t baseTasks,
+                               uint64_t maxCoreNum, bool &enableContiguous) const
+    {
+        enableContiguous = false;
+        const char *env = std::getenv("RKDA_A5_V_SPLIT");
+        if (env != nullptr && env[0] != '\0') {
+            if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+                std::strcmp(env, "False") == 0 || std::strcmp(env, "FALSE") == 0) {
+                return 1;
+            }
+            if (std::strcmp(env, "1") != 0 && std::strcmp(env, "true") != 0 &&
+                std::strcmp(env, "True") != 0 && std::strcmp(env, "TRUE") != 0 &&
+                std::strcmp(env, "auto") != 0) {
+                char *endPtr = nullptr;
+                unsigned long forced = std::strtoul(env, &endPtr, 10);
+                if (endPtr != env && *endPtr == '\0' && forced >= 1UL && forced <= 16UL &&
+                    IsValidVSplitCandidate(tiling, static_cast<uint32_t>(forced))) {
+                    enableContiguous = true;
+                    return static_cast<uint32_t>(forced);
+                }
+            }
+        }
+        enableContiguous = true;
+        if (baseTasks == 0 || maxCoreNum <= 1) {
+            return 1;
+        }
+
+        // Compare equivalent peak full-V work per bottleneck core:
+        // ceil(baseTasks * s / maxCoreNum) / s. Tie-break in favor of smaller s
+        // to minimize repeated Q/K/G/beta prologues.
+        uint32_t bestSplit = 1;
+        uint64_t bestMaxTasksPerCore = (baseTasks + maxCoreNum - 1) / maxCoreNum;
+        if (baseTasks < maxCoreNum) {
+            const std::array<uint32_t, 4> candidates = {{2, 4, 8, 16}};
+            for (uint32_t s : candidates) {
+                if (!IsValidVSplitCandidate(tiling, s)) {
+                    continue;
+                }
+                const uint64_t totalTasks = baseTasks * s;
+                if (totalTasks > maxCoreNum && s > 2U && tiling.seqLen > 2U) {
+                    continue;
+                }
+                const uint64_t maxTasksPerCore = (totalTasks + maxCoreNum - 1) / maxCoreNum;
+                if (maxTasksPerCore * bestSplit < bestMaxTasksPerCore * s) {
+                    bestSplit = s;
+                    bestMaxTasksPerCore = maxTasksPerCore;
+                }
+            }
+        } else if (baseTasks % maxCoreNum != 0 && IsValidVSplitCandidate(tiling, 2U)) {
+            // Multi-wave tail imbalance (e.g., 96 heads on 72 AIV -> 2.0 full-V/core):
+            // allow s=2 (vShard >= 64) when it strictly reduces peak work (e.g., 1.5 full-V/core).
+            const uint64_t totalTasks = baseTasks * 2ULL;
+            const uint64_t maxTasksPerCore = (totalTasks + maxCoreNum - 1) / maxCoreNum;
+            if (maxTasksPerCore < bestMaxTasksPerCore * 2ULL) {
+                bestSplit = 2U;
+            }
+        }
+        return bestSplit;
+    }
+
     void UpdateDynamicBlockDimByTaskUnits(RecurrentKdaTilingData &tiling) const
     {
-        uint64_t taskUnits = static_cast<uint64_t>(tiling.b) * static_cast<uint64_t>(tiling.nv);
-        if (taskUnits == 0) {
-            taskUnits = 1;
+        uint64_t baseTasks = static_cast<uint64_t>(tiling.b) * static_cast<uint64_t>(tiling.nv);
+        if (baseTasks == 0) {
+            baseTasks = 1;
         }
         uint64_t maxCoreNum = (ctx_.aivNum > 0) ? ctx_.aivNum : 1;
+        uint32_t vSplitNum = 1;
+        if (ctx_.isA5 != 0) {
+            bool enableContiguous = false;
+            vSplitNum = SelectA5VSplitNum(tiling, baseTasks, maxCoreNum, enableContiguous);
+            if (enableContiguous) {
+                tiling.a5OptFlags |= RecurrentKda::RKDA_A5_OPT_CONTIGUOUS_TASKS;
+            }
+        }
+        tiling.vSplitNum = vSplitNum;
+        uint64_t taskUnits = baseTasks * static_cast<uint64_t>(vSplitNum);
         uint64_t selectedCoreNum = (taskUnits < maxCoreNum) ? taskUnits : maxCoreNum;
         if (ctx_.isA5 == 0) {
             // Keep the minimum wave count while avoiding partially filled cores.
@@ -630,8 +721,9 @@ private:
             selectedCoreNum = (taskUnits + tasksPerCore - 1) / tasksPerCore;
         }
         tiling.vectorCoreNum = static_cast<uint32_t>(selectedCoreNum);
-        OP_LOGD(ctx_.nodeName, "taskUnits: [%llu], selected vectorCoreNum: [%u]",
-                static_cast<unsigned long long>(taskUnits), tiling.vectorCoreNum);
+        OP_LOGD(ctx_.nodeName, "taskUnits: [%llu], vSplitNum: [%u], a5OptFlags: [0x%x], selected vectorCoreNum: [%u]",
+                static_cast<unsigned long long>(taskUnits), tiling.vSplitNum, tiling.a5OptFlags,
+                tiling.vectorCoreNum);
     }
 
     ge::graphStatus RuleCheckShapeDimAndRelation(RecurrentKdaTilingData &tiling) const
@@ -725,8 +817,10 @@ private:
         if (vStep < static_cast<int64_t>(RKDA_MAX_MTP)) {
             return false;
         }
-        int64_t repeatTime = Ops::Base::CeilDiv(tiling.dv, static_cast<uint32_t>(vStep));
-        vStep = Ops::Base::CeilAlign(Ops::Base::CeilDiv(tiling.dv, static_cast<uint32_t>(repeatTime)),
+        const uint32_t shardV = (ctx_.isA5 != 0 && tiling.vSplitNum > 1 && tiling.dv % tiling.vSplitNum == 0) ?
+                                (tiling.dv / tiling.vSplitNum) : tiling.dv;
+        int64_t repeatTime = Ops::Base::CeilDiv(shardV, static_cast<uint32_t>(vStep));
+        vStep = Ops::Base::CeilAlign(Ops::Base::CeilDiv(shardV, static_cast<uint32_t>(repeatTime)),
                                      static_cast<uint32_t>(vStepAlignment));
         if (vStep < static_cast<int64_t>(RKDA_MAX_MTP)) {
             return false;

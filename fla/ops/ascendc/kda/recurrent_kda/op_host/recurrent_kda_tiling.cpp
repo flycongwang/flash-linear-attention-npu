@@ -440,6 +440,8 @@ void RecurrentKdaTiling::PrintTilingData()
             static_cast<unsigned long long>(tilingData_.valueTokenStride));
     OP_LOGD(context_->GetNodeName(), "valueHeadStride: [%llu]",
             static_cast<unsigned long long>(tilingData_.valueHeadStride));
+    OP_LOGD(context_->GetNodeName(), "vSplitNum: [%u]", tilingData_.vSplitNum);
+    OP_LOGD(context_->GetNodeName(), "a5OptFlags: [0x%x]", tilingData_.a5OptFlags);
 }
 
 ge::graphStatus RecurrentKdaTiling::CalUbSize()

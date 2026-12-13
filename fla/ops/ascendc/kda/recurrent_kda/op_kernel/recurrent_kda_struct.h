@@ -19,6 +19,8 @@
 
 namespace RecurrentKda {
 
+constexpr uint32_t RKDA_A5_OPT_CONTIGUOUS_TASKS = 1U << 0;
+
 #pragma pack(push, 8)
 struct alignas(8) RecurrentKdaTilingData {
     uint32_t vectorCoreNum;
@@ -71,6 +73,8 @@ struct alignas(8) RecurrentKdaTilingData {
     uint64_t keyHeadStride;
     uint64_t valueTokenStride;
     uint64_t valueHeadStride;
+    uint32_t vSplitNum;
+    uint32_t a5OptFlags;
 };
 #pragma pack(pop)
 

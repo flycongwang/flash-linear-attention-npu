@@ -113,6 +113,11 @@ public:
         restUbSize_ = tilingData->ubRestBytes;
         alignK_ = Ceil(tilingData->dk, BF16_NUM_PER_BLOCK) * BF16_NUM_PER_BLOCK;
         alignV_ = Ceil(tilingData->dv, BF16_NUM_PER_BLOCK) * BF16_NUM_PER_BLOCK;
+        a5OptFlags_ = tilingData->a5OptFlags;
+        vSplitNum_ = (tilingData->vSplitNum > 1 &&
+                      realV_ % (STATE_TRANSPOSE_BLOCK * tilingData->vSplitNum) == 0) ?
+                     tilingData->vSplitNum : 1U;
+        vShard_ = realV_ / vSplitNum_;
         eventMte2ToVInitialized_ = false;
         eventVToMte2Initialized_ = false;
         eventVToSInitialized_ = false;
@@ -282,14 +287,21 @@ public:
             ReleaseEvents();
             return;
         }
+        uint64_t blockDim = GetBlockNum();
+        uint64_t taskNum = static_cast<uint64_t>(B_) * NV_ * vSplitNum_;
         uint64_t taskIdx = blockIdx;
-        uint64_t taskNum = B_ * NV_;
-        uint64_t taskStride = GetBlockNum();
+        uint64_t taskEnd = taskNum;
+        uint64_t taskStride = blockDim;
+        if (vSplitNum_ > 1U || (a5OptFlags_ & RKDA_A5_OPT_CONTIGUOUS_TASKS) != 0U) {
+            taskIdx = (taskNum * blockIdx) / blockDim;
+            taskEnd = (taskNum * (blockIdx + 1)) / blockDim;
+            taskStride = 1;
+        }
         RKDATaskInfo currentTask{};
         RKDATaskInfo nextTask{};
         bool taskValid = true;
-        bool hasCurrentTask = PrepareNextTask(taskIdx, taskNum, taskStride, currentTask, taskValid);
-        bool hasNextTask = PrepareNextTask(taskIdx, taskNum, taskStride, nextTask, taskValid);
+        bool hasCurrentTask = PrepareNextTask(taskIdx, taskEnd, taskStride, currentTask, taskValid);
+        bool hasNextTask = PrepareNextTask(taskIdx, taskEnd, taskStride, nextTask, taskValid);
         if (!taskValid) {
             ReleaseEvents();
             return;
@@ -299,13 +311,14 @@ public:
             CopyInBeta(currentTask.seq0, currentTask.seq1, currentTask.head);
             statePrefetched = ProcessHead(
                 currentTask.batch, currentTask.seq0, currentTask.seq1,
-                currentTask.head, currentTask.stateSlot, statePrefetched,
-                hasNextTask, nextTask.stateSlot, nextTask.head);
+                currentTask.head, currentTask.stateSlot, currentTask.vStart, currentTask.vEnd,
+                statePrefetched, hasNextTask, nextTask.stateSlot, nextTask.head,
+                nextTask.vStart, nextTask.vEnd);
             if (!hasNextTask) {
                 break;
             }
             currentTask = nextTask;
-            hasNextTask = PrepareNextTask(taskIdx, taskNum, taskStride, nextTask, taskValid);
+            hasNextTask = PrepareNextTask(taskIdx, taskEnd, taskStride, nextTask, taskValid);
             if (!taskValid) {
                 ReleaseEvents();
                 return;
@@ -319,18 +332,22 @@ private:
         uint64_t batch;
         uint64_t head;
         uint64_t stateSlot;
+        uint64_t vStart;
+        uint64_t vEnd;
         int64_t seq0;
         int64_t seq1;
     };
 
-    __aicore__ inline bool PrepareNextTask(uint64_t &taskIdx, uint64_t taskNum, uint64_t taskStride,
+    __aicore__ inline bool PrepareNextTask(uint64_t &taskIdx, uint64_t taskEnd, uint64_t taskStride,
                                            RKDATaskInfo &task, bool &taskValid)
     {
         taskValid = true;
-        while (taskIdx < taskNum) {
+        while (taskIdx < taskEnd) {
             uint64_t currentTaskIdx = taskIdx;
             taskIdx += taskStride;
-            uint64_t batch = currentTaskIdx / NV_;
+            uint64_t vSlice = currentTaskIdx % vSplitNum_;
+            uint64_t headTaskIdx = currentTaskIdx / vSplitNum_;
+            uint64_t batch = headTaskIdx / NV_;
             int64_t seq0 = SequenceStart(batch);
             int64_t seq1 = SequenceEnd(batch);
             int64_t seqLen64 = seq1 - seq0;
@@ -348,8 +365,10 @@ private:
                 return false;
             }
             task.batch = batch;
-            task.head = currentTaskIdx % NV_;
+            task.head = headTaskIdx % NV_;
             task.stateSlot = stateSlot;
+            task.vStart = vSlice * vShard_;
+            task.vEnd = task.vStart + vShard_;
             task.seq0 = seq0;
             task.seq1 = seq1;
             return true;
@@ -593,20 +612,22 @@ private:
     }
 
     __aicore__ inline void CopyInQKVGate(uint64_t qOffset, uint64_t kOffset, uint64_t vOffset,
-                                         uint64_t gateOffset, int32_t seqLen, uint64_t head)
+                                         uint64_t gateOffset, int32_t seqLen, uint64_t head,
+                                         uint32_t vLoadDim)
     {
         LocalTensor<inType> qLocal = qInQueue_.AllocTensor<inType>();
         LocalTensor<inType> kLocal = kInQueue_.AllocTensor<inType>();
         LocalTensor<inType> vLocal = vInQueue_.AllocTensor<inType>();
+        uint32_t alignVLoad = Ceil(vLoadDim, BF16_NUM_PER_BLOCK) * BF16_NUM_PER_BLOCK;
 
         DataCopyExtParams qInParams{static_cast<uint16_t>(seqLen), static_cast<uint32_t>(realK_ * sizeof(inType)),
                                     static_cast<uint32_t>((queryTokenStride_ - realK_) * sizeof(inType)), 0, 0};
         DataCopyExtParams kInParams{static_cast<uint16_t>(seqLen), static_cast<uint32_t>(realK_ * sizeof(inType)),
                                     static_cast<uint32_t>((keyTokenStride_ - realK_) * sizeof(inType)), 0, 0};
-        DataCopyExtParams vInParams{static_cast<uint16_t>(seqLen), static_cast<uint32_t>(realV_ * sizeof(inType)),
-                                    static_cast<uint32_t>((valueTokenStride_ - realV_) * sizeof(inType)), 0, 0};
+        DataCopyExtParams vInParams{static_cast<uint16_t>(seqLen), static_cast<uint32_t>(vLoadDim * sizeof(inType)),
+                                    static_cast<uint32_t>((valueTokenStride_ - vLoadDim) * sizeof(inType)), 0, 0};
         DataCopyPadExtParams<inType> qkPadParams{true, 0, static_cast<uint8_t>(alignK_ - realK_), 0};
-        DataCopyPadExtParams<inType> vPadParams{true, 0, static_cast<uint8_t>(alignV_ - realV_), 0};
+        DataCopyPadExtParams<inType> vPadParams{true, 0, static_cast<uint8_t>(alignVLoad - vLoadDim), 0};
 
         DataCopyPad(qLocal, queryGm_[qOffset], qInParams, qkPadParams);
         DataCopyPad(kLocal, keyGm_[kOffset], kInParams, qkPadParams);
@@ -627,7 +648,7 @@ private:
         vLocal = vInQueue_.DeQue<inType>();
         Cast(qInUb, qLocal, AscendC::RoundMode::CAST_NONE, alignK_ * seqLen);
         Cast(kInUb, kLocal, AscendC::RoundMode::CAST_NONE, alignK_ * seqLen);
-        Cast(vInUb, vLocal, AscendC::RoundMode::CAST_NONE, alignV_ * seqLen);
+        Cast(vInUb, vLocal, AscendC::RoundMode::CAST_NONE, alignVLoad * seqLen);
         AscendC::PipeBarrier<PIPE_V>();
         if (useQkL2norm_) {
             NormalizeRows(qInUb, seqLen);
@@ -1177,40 +1198,46 @@ private:
     }
 
     __aicore__ inline bool ProcessHead(uint64_t batchIdx, int64_t seq0, int64_t seq1,
-                                      uint64_t head_i, uint64_t stateSlot, bool statePrefetched,
-                                      bool hasNextTask, uint64_t nextStateSlot, uint64_t nextHead)
+                                      uint64_t head_i, uint64_t stateSlot,
+                                      uint64_t vStart, uint64_t vEnd, bool statePrefetched,
+                                      bool hasNextTask, uint64_t nextStateSlot, uint64_t nextHead,
+                                      uint64_t nextVStart, uint64_t nextVEnd)
     {
+        uint32_t curVShard = static_cast<uint32_t>(vEnd - vStart);
+        uint32_t alignVShard = Ceil(curVShard, BF16_NUM_PER_BLOCK) * BF16_NUM_PER_BLOCK;
         uint64_t qkHead = head_i / (NV_ / NK_);
         uint64_t qOffset = static_cast<uint64_t>(seq0) * queryTokenStride_ + qkHead * queryHeadStride_;
         uint64_t kOffset = static_cast<uint64_t>(seq0) * keyTokenStride_ + qkHead * keyHeadStride_;
-        uint64_t vOffset = static_cast<uint64_t>(seq0) * valueTokenStride_ + head_i * valueHeadStride_;
+        uint64_t vOffset = static_cast<uint64_t>(seq0) * valueTokenStride_ + head_i * valueHeadStride_ + vStart;
         uint64_t gateOffset = (static_cast<uint64_t>(seq0) * NV_ + head_i) * realK_;
         CopyInQKVGate(
-            qOffset, kOffset, vOffset, gateOffset, static_cast<int32_t>(seq1 - seq0), head_i);
-        if (realV_ == 0) {
+            qOffset, kOffset, vOffset, gateOffset, static_cast<int32_t>(seq1 - seq0), head_i, curVShard);
+        if (curVShard == 0) {
             return false;
         }
-        uint64_t nextVOffset = statePrefetched ? vStep_ : 0;
+        uint32_t firstSingleV = (vStart + vStep_ > vEnd) ? static_cast<uint32_t>(vEnd - vStart) : vStep_;
+        uint64_t nextVOffset = statePrefetched ? (vStart + firstSingleV) : vStart;
         uint32_t queuedBufferNum = statePrefetched ? 1 : 0;
         for (uint32_t bufferIdx = queuedBufferNum;
-             bufferIdx < INPUT_BUFFER_NUM && nextVOffset < realV_; ++bufferIdx) {
+             bufferIdx < INPUT_BUFFER_NUM && nextVOffset < vEnd; ++bufferIdx) {
             uint32_t nextSingleV =
-                nextVOffset + vStep_ > realV_ ? realV_ - nextVOffset : vStep_;
+                nextVOffset + vStep_ > vEnd ? static_cast<uint32_t>(vEnd - nextVOffset) : vStep_;
             PrefetchState(stateSlot, head_i, nextVOffset, nextSingleV);
-            nextVOffset += vStep_;
+            nextVOffset += nextSingleV;
         }
         bool nextStatePrefetched = false;
-        for (uint64_t v_i = 0; v_i < realV_; v_i += vStep_) {
-            uint32_t curSingleV = v_i + vStep_ > realV_ ? realV_ - v_i : vStep_;
+        for (uint64_t v_i = vStart; v_i < vEnd; v_i += vStep_) {
+            uint32_t curSingleV = v_i + vStep_ > vEnd ? static_cast<uint32_t>(vEnd - v_i) : vStep_;
             LoadPrefetchedState(curSingleV);
-            if (nextVOffset < realV_) {
+            if (nextVOffset < vEnd) {
                 uint32_t nextSingleV =
-                    nextVOffset + vStep_ > realV_ ? realV_ - nextVOffset : vStep_;
+                    nextVOffset + vStep_ > vEnd ? static_cast<uint32_t>(vEnd - nextVOffset) : vStep_;
                 PrefetchState(stateSlot, head_i, nextVOffset, nextSingleV);
-                nextVOffset += vStep_;
-            } else if (hasNextTask && !nextStatePrefetched) {
-                uint32_t nextSingleV = realV_ > vStep_ ? vStep_ : realV_;
-                PrefetchState(nextStateSlot, nextHead, 0, nextSingleV);
+                nextVOffset += nextSingleV;
+            } else if (hasNextTask && !nextStatePrefetched && nextVStart < nextVEnd) {
+                uint32_t nextSingleV = (nextVStart + vStep_ > nextVEnd) ?
+                    static_cast<uint32_t>(nextVEnd - nextVStart) : vStep_;
+                PrefetchState(nextStateSlot, nextHead, nextVStart, nextSingleV);
                 nextStatePrefetched = true;
             }
             uint64_t pendingAttnOffset = 0;
@@ -1220,7 +1247,7 @@ private:
             for (int64_t seq_i = seq0; seq_i < seq1; seq_i++) {
                 uint64_t betaOffset = static_cast<uint64_t>(seq_i - seq0);
                 uint64_t curQKOffset = static_cast<uint64_t>(seq_i - seq0) * alignK_;
-                uint64_t curVOffset = static_cast<uint64_t>(seq_i - seq0) * alignV_ + v_i;
+                uint64_t curVOffset = static_cast<uint64_t>(seq_i - seq0) * alignVShard + (v_i - vStart);
                 uint64_t attnOffset = (static_cast<uint64_t>(seq_i) * NV_ + head_i) * realV_ + v_i;
                 uint64_t curStateSlot = StateSlotForToken(batchIdx, seq0, seq_i);
                 uint64_t curStateOutSlot = curStateSlot;
@@ -1337,6 +1364,9 @@ private:
     uint64_t stateOutStride2_;
     uint64_t stateOutStride3_;
     uint32_t vStep_;
+    uint32_t vSplitNum_;
+    uint32_t vShard_;
+    uint32_t a5OptFlags_;
     uint32_t stateOutBufferNum_;
     uint32_t attnOutBufferNum_;
     uint32_t restUbSize_;
