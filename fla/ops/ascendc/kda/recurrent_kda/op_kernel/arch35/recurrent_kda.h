@@ -1066,7 +1066,7 @@ private:
     }
 
     __aicore__ inline void Compute(uint32_t curSingleV, uint64_t curQKOffset,
-                                   uint64_t curVOffset, uint64_t betaOffset)
+                                   uint64_t curVOffset, uint64_t betaOffset, bool storeStateNow)
     {
         if (alignK_ == TWO_V_LENGTH) {
             DecayMatVecReduce128(stateInUb, gateInUb[curQKOffset],
@@ -1094,7 +1094,7 @@ private:
             ReduceSumDispatch(attnInUb, broadTmpInUb, curSingleV);
         }
         LocalTensor<outType> attnOutLocal = attnOutQueue_.AllocTensor<outType>();
-        if (shouldStoreState_) {
+        if (storeStateNow) {
             LocalTensor<stateType> stateOutLocal = stateOutQueue_.AllocTensor<stateType>();
             if constexpr (std::is_same<stateType, float32_t>()) {
                 DataCopy(stateOutLocal, stateInUb, alignK_ * curSingleV);
@@ -1258,6 +1258,9 @@ private:
             uint64_t pendingStateSlot = 0;
             bool hasPendingAttn = false;
             bool hasPendingState = false;
+            const bool pipelineOpt = (a5OptFlags_ & RKDA_A5_OPT_PIPELINE) != 0U;
+            const bool mergeStateWrite =
+                (a5OptFlags_ & RKDA_A5_OPT_MERGE_STATE_WRITE) != 0U && !hasSsmStateIndices_;
             for (int64_t seq_i = seq0; seq_i < seq1; seq_i++) {
                 uint64_t betaOffset = static_cast<uint64_t>(seq_i - seq0);
                 uint64_t curQKOffset = static_cast<uint64_t>(seq_i - seq0) * alignK_;
@@ -1268,8 +1271,8 @@ private:
                 if (alignK_ != TWO_V_LENGTH) {
                     beta_ = LoadBeta(betaOffset);
                 }
-                Compute(curSingleV, curQKOffset, curVOffset, betaOffset);
-                const bool pipelineOpt = (a5OptFlags_ & RKDA_A5_OPT_PIPELINE) != 0U;
+                const bool storeStateNow = shouldStoreState_ && (!mergeStateWrite || (seq_i + 1 == seq1));
+                Compute(curSingleV, curQKOffset, curVOffset, betaOffset, storeStateNow);
                 if (pipelineOpt || attnOutBufferNum_ == BUFFER_NUM) {
                     CopyOutAttn(attnOffset, curSingleV);
                 } else {
@@ -1279,7 +1282,7 @@ private:
                     pendingAttnOffset = attnOffset;
                     hasPendingAttn = true;
                 }
-                if (shouldStoreState_) {
+                if (storeStateNow) {
                     if (pipelineOpt || stateOutBufferNum_ == BUFFER_NUM) {
                         CopyOutState(curStateOutSlot, head_i, v_i, curSingleV);
                     } else {
