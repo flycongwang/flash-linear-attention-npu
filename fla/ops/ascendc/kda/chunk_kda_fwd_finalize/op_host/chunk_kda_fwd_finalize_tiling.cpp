@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -20,6 +21,16 @@ constexpr uint32_t FINALIZE_MIX_BATCH_MODE = 1;
 constexpr uint64_t FINALIZE_AIV_MOVER_DENSE_MIN_CHUNKS_PER_CORE = 4;
 constexpr uint64_t FINALIZE_AIV_MOVER_VARLEN_MIN_CHUNKS_PER_CORE = 8;
 constexpr uint64_t FINALIZE_A2A3_HEAD_GROUP_SIZE = 1;
+
+bool IsFinalizeA5OptEnabled()
+{
+    const char *env = std::getenv("FLA_KDA_FINALIZE_A5_OPT");
+    if (env == nullptr || env[0] == '\0') {
+        return true;
+    }
+    return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+           std::strcmp(env, "False") != 0 && std::strcmp(env, "FALSE") != 0;
+}
 
 struct FinalizeShape {
     uint64_t batch = 0;
@@ -364,6 +375,8 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
     tiling.set_isVarLen(isVarLen);
     tiling.set_outputSequenceMajor(info.sequenceMajor);
     tiling.set_stateVFirst(*stateVFirst);
+    const bool enableA5Opt = isA5 && IsFinalizeA5OptEnabled();
+    tiling.set_enableA5Opt(enableA5Opt);
     const uint64_t minimumChunksPerCore =
         schedule.chunkWorkItems / schedule.usedCoreNum;
     const uint64_t moverMinimumChunksPerCore = isVarLen
@@ -376,8 +389,9 @@ ge::graphStatus Tiling4ChunkKdaFwdFinalize(gert::TilingContext *context)
     const uint64_t tilingKey = GET_TPL_TILING_KEY(
         static_cast<uint64_t>(useAivInputMover ? 1 : 0));
     context->SetTilingKey(tilingKey);
-    OP_LOGD(context->GetNodeName(), "tilingKey: %lu, useAivInputMover: %d",
-            static_cast<unsigned long>(tilingKey), useAivInputMover);
+    OP_LOGD(context->GetNodeName(),
+            "tilingKey: %lu, useAivInputMover: %d, enableA5Opt: %d",
+            static_cast<unsigned long>(tilingKey), useAivInputMover, enableA5Opt);
     context->SetBlockDim(schedule.usedCoreNum);
     if (useAivInputMover &&
         context->SetScheduleMode(FINALIZE_MIX_BATCH_MODE) != ge::GRAPH_SUCCESS) {

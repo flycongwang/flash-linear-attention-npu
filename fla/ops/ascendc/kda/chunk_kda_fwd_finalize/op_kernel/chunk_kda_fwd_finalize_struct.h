@@ -23,6 +23,7 @@ struct ChunkKdaFwdFinalizeTilingData {
     bool isVarLen;
     bool outputSequenceMajor;
     bool stateVFirst;
+    bool enableA5Opt;
 };
 
 struct FinalizeChunk {

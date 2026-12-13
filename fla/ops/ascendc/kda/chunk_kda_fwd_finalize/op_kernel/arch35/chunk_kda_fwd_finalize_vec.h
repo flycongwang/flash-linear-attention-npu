@@ -69,8 +69,10 @@ public:
         const uint32_t begin = WorkBegin(total, workgroup_, args_.tiling.usedCoreNum);
         const uint32_t end = WorkEnd(total, workgroup_, args_.tiling.usedCoreNum);
         // 与 AIC 使用相同的主体 chunk / 尾部 4-head 组映射和消费顺序。
+        // A5 优化开启时 varlen 同样按 4-head 组均摊余下 chunk，消除尾波失衡。
         const uint32_t cores = args_.tiling.usedCoreNum;
-        const bool balanceTail = !args_.tiling.isVarLen &&
+        const bool balanceTail =
+            (!args_.tiling.isVarLen || args_.tiling.enableA5Opt) &&
             partitions == 1 && total >= cores && total % cores != 0;
         const uint32_t fullChunksPerCore = total / cores;
         const uint32_t headGroups = CeilDiv(args_.tiling.valueHeadNum, Shape::kHeadsPerGroup);
@@ -127,9 +129,10 @@ public:
             }
         }
         // 收掉最后一次 free，保证每个 ready 都有对应消费，flag 可安全复用。
+        // 必须与循环内 PublishQhInputsToL1 使用同一条 PIPE_MTE3，避免 PIPE_MTE2 抢占信用造成死锁。
         for (uint32_t localSlot = 0; localSlot < 2; ++localSlot) {
             if (l1SlotInFlight[localSlot]) {
-                CrossCoreWaitFlag<A5Sync::kCrossCoreMode, PIPE_MTE2>(
+                CrossCoreWaitFlag<A5Sync::kCrossCoreMode, PIPE_MTE3>(
                     A5Sync::kAivL1ReusableFlagId[localSlot]);
             }
         }

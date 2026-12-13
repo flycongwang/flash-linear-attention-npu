@@ -37,6 +37,7 @@ __global__ __aicore__ void chunk_kda_fwd_finalize(
     args.tiling.isVarLen = tilingData.isVarLen;
     args.tiling.outputSequenceMajor = tilingData.outputSequenceMajor;
     args.tiling.stateVFirst = tilingData.stateVFirst;
+    args.tiling.enableA5Opt = tilingData.enableA5Opt;
 
     constexpr bool kUseAivInputMover =
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310

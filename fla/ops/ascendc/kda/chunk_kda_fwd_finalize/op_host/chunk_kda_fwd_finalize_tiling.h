@@ -20,6 +20,7 @@ TILING_DATA_FIELD_DEF(uint32_t, headsPerPartition);
 TILING_DATA_FIELD_DEF(bool, isVarLen);
 TILING_DATA_FIELD_DEF(bool, outputSequenceMajor);
 TILING_DATA_FIELD_DEF(bool, stateVFirst);
+TILING_DATA_FIELD_DEF(bool, enableA5Opt);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(ChunkKdaFwdFinalize, ChunkKdaFwdFinalizeTilingData)

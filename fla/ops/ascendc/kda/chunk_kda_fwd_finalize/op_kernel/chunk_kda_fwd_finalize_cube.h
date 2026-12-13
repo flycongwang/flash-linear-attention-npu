@@ -58,6 +58,7 @@ class FinalizeCube {
     static constexpr uint32_t kL0AOffset[2] = {0, 16 * 1024};
     static constexpr uint32_t kL0BOffset[2] = {0, 32 * 1024};
     static constexpr uint8_t kL0CMutexBase = 2;
+    static constexpr uint8_t kL1LaneMutexBase = 6; // Mutex 6..9 for 4 L1 lanes
 
 public:
     __aicore__ inline void Init(const FinalizeArgs &args)
@@ -72,6 +73,14 @@ public:
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
         if ASCEND_IS_AIC {
             SetLoadDataPaddingValue<Element>(static_cast<Element>(0));
+            if constexpr (!UseAivInputMover) {
+                if (args.tiling.enableA5Opt) {
+                    q_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+                    a_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+                    v_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+                    h_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+                }
+            }
         }
 #endif
     }
@@ -90,8 +99,10 @@ public:
         const uint32_t begin = WorkBegin(total, core_, args_.tiling.usedCoreNum);
         const uint32_t end = WorkEnd(total, core_, args_.tiling.usedCoreNum);
         // 主体只分 chunk；余下不足一轮核数的 chunk 才按 4-head 组均摊。
+        // A5 优化开启时 varlen 同样启用尾波 4-head 均摊（无 GVA/HK 约束，与 AIV 映射完全一致）。
         const uint32_t cores = args_.tiling.usedCoreNum;
-        const bool balanceTail = kFinalizeA5 && !args_.tiling.isVarLen &&
+        const bool balanceTail = kFinalizeA5 &&
+            (!args_.tiling.isVarLen || args_.tiling.enableA5Opt) &&
             partitions == 1 && total >= cores && total % cores != 0;
         const uint32_t fullChunksPerCore = total / cores;
         const uint32_t headGroups = CeilDiv(args_.tiling.valueHeadNum, Shape::kHeadsPerGroup);
@@ -413,12 +424,19 @@ private:
                                     uint32_t outputSlot)
     {
         const uint32_t lane = localHead * kL1HeadBytes;
+#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+        // AIC-only 开启 A5 优化时，4 条独立 L1 lane 各持独立 Mutex(6..9)，
+        // 解锁跨 head 的 MTE2(head+1) 与 MTE1/M/FIX(head) 流水重叠。
+        const uint8_t l1Mutex = args_.tiling.enableA5Opt
+            ? static_cast<uint8_t>(kL1LaneMutexBase + localHead)
+            : static_cast<uint8_t>(0);
+#endif
         if constexpr (!UseAivInputMover) {
             const uint64_t qOffset = InputOffset(args_, chunk, head, Shape::kHeadDim);
             const uint64_t aOffset = InputOffset(args_, chunk, head, Shape::kChunkRows);
             const uint64_t hOffset = StateOffset(args_, chunk, head);
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
-            Mutex::Lock<PIPE_MTE2>(0);
+            Mutex::Lock<PIPE_MTE2>(l1Mutex);
 #endif
             LoadOperands<TileCopyQH, HLayout>(
                 q_, h_, qOffset, hOffset, lane + kQOffset, lane + kHOffset,
@@ -429,8 +447,8 @@ private:
                 chunk.validRows, chunk.validRows, Shape::kChunkRows,
                 Shape::kChunkRows, Shape::kHeadDim);
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
-            Mutex::Unlock<PIPE_MTE2>(0);
-            Mutex::Lock<PIPE_MTE1>(0);
+            Mutex::Unlock<PIPE_MTE2>(l1Mutex);
+            Mutex::Lock<PIPE_MTE1>(l1Mutex);
 #else
             SetFlag<HardEvent::MTE2_MTE1>(0);
             WaitFlag<HardEvent::MTE2_MTE1>(0);
@@ -444,7 +462,9 @@ private:
             // Q/H 先 ready，第一路 MTE1/MMAD 可与 AIV 的 Aqk/V 搬运重叠。
             CrossCoreWaitFlag<A5Sync::kCrossCoreMode, PIPE_MTE1>(
                 A5Sync::kAicQhReadyFlagId[localHead]);
-            Mutex::Lock<PIPE_MTE1>(0);
+            if (!args_.tiling.enableA5Opt) {
+                Mutex::Lock<PIPE_MTE1>(0);
+            }
 #endif
         }
         // 第一项初始化 L0C，第二项直接累加；两个槽仅用于跨 head 的 MMAD/Fixpipe 流水。
@@ -466,8 +486,12 @@ private:
                                           Shape::kChunkRows, Shape::kChunkRows,
                                           Shape::kHeadDim, 1, outputSlot);
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
-        Mutex::Unlock<PIPE_MTE1>(0);
-        if constexpr (UseAivInputMover) {
+        if constexpr (!UseAivInputMover) {
+            Mutex::Unlock<PIPE_MTE1>(l1Mutex);
+        } else {
+            if (!args_.tiling.enableA5Opt) {
+                Mutex::Unlock<PIPE_MTE1>(0);
+            }
             // Q/H 与 Aqk/V 均已离开 L1，AIV 可提前复用该 head 槽。
             CrossCoreSetFlag<A5Sync::kCrossCoreMode, PIPE_MTE1>(
                 A5Sync::kAicL1ReusableFlagId[localHead]);
