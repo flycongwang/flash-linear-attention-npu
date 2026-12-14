@@ -13,9 +13,10 @@ inline ChunkKdaFwdArch35Options ConfigureChunkKdaFwdArch35(
     bool isAscend950, bool qIsBf16, bool rawGIsFp32, bool hasALog,
     bool useGateInKernel, bool safeGate, bool isVarLen, int64_t seqlen,
     int64_t vHeads, int64_t chunkSize, int64_t kDim, int64_t vDim,
-    bool storeQG, bool storeVNew, bool storeH)
+    bool storeW, bool storeU, bool storeQG, bool storeVNew, bool storeH)
 {
     ChunkKdaFwdArch35Options options;
+    (void)storeQG;
     const bool shapeSupported =
         isAscend950 && chunkSize == 64 && kDim == 128 && vDim == 128;
     if (!shapeSupported) {
@@ -31,10 +32,11 @@ inline ChunkKdaFwdArch35Options ConfigureChunkKdaFwdArch35(
     options.useDenseFwdH = denseAligned && qIsBf16;
     const bool canFusePreparePostWu =
         denseAligned && qIsBf16 && safeGate && vHeads % 2 == 0;
+    // ChunkKdaFwdFwdH consumes addresses.gk/w/u/akk/aqk/qgScaled/kg independently of
+    // computeGateInPrepare and storeQG, but does not write finalized w/u back to GM.
     options.fusePostWuIntoFwdH =
         options.useDenseFwdH && canFusePreparePostWu &&
-        options.computeGateInPrepare &&
-        !storeQG && !storeVNew && !storeH;
+        !storeW && !storeU && !storeVNew && !storeH;
     options.fusePostWu =
         canFusePreparePostWu && !options.fusePostWuIntoFwdH;
     return options;

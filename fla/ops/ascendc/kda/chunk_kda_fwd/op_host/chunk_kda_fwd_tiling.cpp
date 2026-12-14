@@ -215,7 +215,7 @@ ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *context)
         isAscend950, qDesc->GetDataType() == ge::DT_BF16,
         gDesc->GetDataType() == ge::DT_FLOAT, hasALog, useGateInKernel,
         safeGate, isVarLen, shape.seqlen, shape.vHeads, chunkSize,
-        shape.kDim, shape.vDim, storeQG, storeVNew, storeH);
+        shape.kDim, shape.vDim, storeW, storeU, storeQG, storeVNew, storeH);
 
     const uint64_t dataBytes =
         qDesc->GetDataType() == ge::DT_FLOAT ? sizeof(float) : sizeof(uint16_t);

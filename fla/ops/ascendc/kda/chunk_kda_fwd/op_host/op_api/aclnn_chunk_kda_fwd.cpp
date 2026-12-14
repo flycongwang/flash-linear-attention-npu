@@ -1092,9 +1092,10 @@ aclnnStatus aclnnChunkKdaFwdGetWorkspaceSize(
         ? AllocTensor(executorPtr, splitStages ? vShape4 : placeholderShape,
                       params.q->GetDataType())
         : uExport;
+    // Downstream stages (PostWU/FwdH/Finalize) consume qgScaled, not qg; keep qgCompute
+    // as a placeholder unless the caller explicitly requests qgOut so Prepare skips dead writes.
     const aclTensor *qgCompute = qgExport == nullptr
-        ? AllocTensor(executorPtr, splitStages ? kShape4 : placeholderShape,
-                      params.q->GetDataType())
+        ? AllocTensor(executorPtr, placeholderShape, params.q->GetDataType())
         : qgExport;
     const aclTensor *kgCompute = kgExport == nullptr
         ? AllocTensor(executorPtr, splitStages ? kShape4 : placeholderShape,

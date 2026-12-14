@@ -515,14 +515,9 @@ static __simd_vf__ inline void PrepareKdaGateQwKgRegbase(
             StoreKdaGateRegbasePair<OutputT>(
                 kgOut + offset, outputZeroReg, outputOneReg, inputMask, floatMask);
 
-            if constexpr (STORE_DIRECT) {
-                LoadKdaGateRegbasePair<InputT>(inputZeroReg, inputOneReg, v + offset, inputMask);
-                Mul(outputZeroReg, inputZeroReg, betaReg, floatMask);
-                Mul(outputOneReg, inputOneReg, betaReg, floatMask);
-                StoreKdaGateRegbasePair<InputT>(
-                    vDirect + offset, outputZeroReg, outputOneReg, inputMask, floatMask);
-            }
             if constexpr (EXPORT_FINAL_KG) {
+                // Compute finalKg = k * exp2(finalRef - gate) while raw k is still live in
+                // inputZeroReg/inputOneReg; wOut aliases k in UB so reloading k is invalid.
                 RegTensor<float> finalRefZeroReg;
                 RegTensor<float> finalRefOneReg;
                 LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
@@ -539,11 +534,20 @@ static __simd_vf__ inline void PrepareKdaGateQwKgRegbase(
                 Maxs(finalNegOneReg, finalNegOneReg, KDA_EXP_INPUT_MIN, floatMask);
                 ExpFloatTwoReg(finalNegZeroReg, finalNegOneReg,
                                finalNegZeroReg, finalNegOneReg, floatMask);
-                LoadKdaGateRegbasePair<InputT>(inputZeroReg, inputOneReg, k + offset, inputMask);
-                MulFloatTwoReg(outputZeroReg, outputOneReg, inputZeroReg, inputOneReg,
+                MulFloatTwoReg(finalNegZeroReg, finalNegOneReg, inputZeroReg, inputOneReg,
                                finalNegZeroReg, finalNegOneReg, floatMask);
+            }
+            if constexpr (STORE_DIRECT) {
+                LoadKdaGateRegbasePair<InputT>(inputZeroReg, inputOneReg, v + offset, inputMask);
+                Mul(outputZeroReg, inputZeroReg, betaReg, floatMask);
+                Mul(outputOneReg, inputOneReg, betaReg, floatMask);
                 StoreKdaGateRegbasePair<InputT>(
-                    finalKgOut + offset, outputZeroReg, outputOneReg, inputMask, floatMask);
+                    vDirect + offset, outputZeroReg, outputOneReg, inputMask, floatMask);
+            }
+            if constexpr (EXPORT_FINAL_KG) {
+                // finalKgOut aliases vTyped; writing after v + offset load above is race-free.
+                StoreKdaGateRegbasePair<InputT>(
+                    finalKgOut + offset, finalNegZeroReg, finalNegOneReg, inputMask, floatMask);
             }
         }
     }
@@ -1735,7 +1739,7 @@ private:
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
             bool fuseQwKg = SAFE_GATE && BT_ == 64 && K_ == 128 && V_ == 128 && subBlockNum == 1;
             if (fuseQwKg) {
-                PrepareKdaGateQwKgRegbase<T, SCORE_T, GK_T, true, true, false, true, SAFE_GATE>(
+                PrepareKdaGateQwKgRegbase<T, SCORE_T, GK_T, true, true, exportFinalKg, true, SAFE_GATE>(
                     (__ubuf__ T *)reinterpret_cast<uint64_t>(qTyped.GetPhyAddr()),
                     (__ubuf__ T *)reinterpret_cast<uint64_t>(kTyped.GetPhyAddr()),
                     (__ubuf__ SCORE_T *)reinterpret_cast<uint64_t>(qScore.GetPhyAddr()),
@@ -1745,26 +1749,13 @@ private:
                     (__ubuf__ T *)reinterpret_cast<uint64_t>(directW.GetPhyAddr()),
                     (__ubuf__ T *)reinterpret_cast<uint64_t>(vTyped.GetPhyAddr()),
                     (__ubuf__ T *)reinterpret_cast<uint64_t>(directV.GetPhyAddr()),
-                    nullptr,
+                    (__ubuf__ T *)reinterpret_cast<uint64_t>(vTyped.GetPhyAddr()),
                     (__ubuf__ float *)reinterpret_cast<uint64_t>(betaFp32.GetPhyAddr()),
                     (__ubuf__ GK_T *)reinterpret_cast<uint64_t>(gateTyped.GetPhyAddr()),
                     (__ubuf__ float *)reinterpret_cast<uint64_t>(refFp32.GetPhyAddr()),
-                    nullptr,
+                    (__ubuf__ float *)reinterpret_cast<uint64_t>(finalRefFp32.GetPhyAddr()),
                     static_cast<uint16_t>(tileRows), static_cast<uint16_t>(K_),
                     static_cast<uint16_t>(tileRows));
-                if constexpr (exportFinalKg) {
-                    // vTyped remains an input to the fused direct-V write. Produce finalKg only
-                    // after that call completes so its writeback cannot race the first V load.
-                    // The typed helper also keeps BF16 finalKg within the score-safe exp range.
-                    PipeBarrier<PIPE_V>();
-                    PrepareKdaGateKgRegbase<T, T, GK_T, true>(
-                        (__ubuf__ T *)reinterpret_cast<uint64_t>(vTyped.GetPhyAddr()),
-                        (__ubuf__ T *)reinterpret_cast<uint64_t>(kTyped.GetPhyAddr()),
-                        (__ubuf__ GK_T *)reinterpret_cast<uint64_t>(gateTyped.GetPhyAddr()),
-                        (__ubuf__ float *)reinterpret_cast<uint64_t>(finalRefFp32.GetPhyAddr()),
-                        static_cast<uint16_t>(tileRows), static_cast<uint16_t>(K_),
-                        static_cast<uint16_t>(tileRows));
-                }
             } else {
                 PrepareKdaGateQwRegbase<T, SCORE_T, GK_T, true, SAFE_GATE>(
                     (__ubuf__ T *)reinterpret_cast<uint64_t>(qTyped.GetPhyAddr()),
@@ -1856,13 +1847,15 @@ private:
                 CopyVectorOut(scoreWorkspace_, ScoreScratchOffset(scoreSlot, KDA_SCORE_SCRATCH_KG, tileRow),
                               kgScore, elems);
             }
-                StorePreparedQG(b, hv, start + tileRow, directQ, elems);
-                CopyVectorOut(w_, KVOffset(b, hv, start + tileRow, 0, K_), directW, elems);
-                CopyVectorOut(vNew_, KVOffset(b, hv, start + tileRow, 0, V_), directV,
-                              tileRows * V_);
-                if constexpr (exportFinalKg) {
+            StorePreparedQG(b, hv, start + tileRow, directQ, elems);
+            CopyVectorOut(w_, KVOffset(b, hv, start + tileRow, 0, K_), directW, elems);
+            CopyVectorOut(vNew_, KVOffset(b, hv, start + tileRow, 0, V_), directV,
+                          tileRows * V_);
+            if constexpr (exportFinalKg) {
+                if (fuseQwKg) {
                     CopyVectorOut(finalKg_, KVOffset(b, hv, start + tileRow, 0, K_), vTyped, elems);
                 }
+            }
 #endif
             SignalGateOutputDone();
             qwOutputPending = true;
@@ -4251,40 +4244,38 @@ private:
 
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
             if constexpr (SAFE_GATE && COMPILE_BT == 64 && COMPILE_K == 128 && COMPILE_V == 128) {
-                // 该形态由 prepare 承担 post-Wu 的产出（融合路径），但状态更新消费的
-                // gated K 必须相对 chunk 末行：kg[row] = k[row] * 2^(gk_last - gk[row])。
-                // 计分流水的暂存按计分块参考行组织不能直接复用，这里在收尾阶段按同一
-                // 行覆盖（与本函数已校验的 aqk/akk 导出一致）从 GM 重算后写回。
-                const uint64_t kgHead = hv / (HV_ / H_);
-                LocalTensor<float> kgArena = arena[2 * matrixElems + qgElems];
-                LocalTensor<float> kgGateRows = kgArena;
-                LocalTensor<float> kgRefRow = kgGateRows[qgElems];
-                // typedBase 已按 float 视图偏移，T 与 float 的别名区不能重叠。
-                const uint64_t kgTypedOffset =
-                    (3 * qgElems + K_) * (sizeof(float) / sizeof(T));
-                LocalTensor<T> kgTyped = typedBase[kgTypedOffset];
-                CopyVectorIn(kgGateRows, gk_, KVOffset(b, hv, start + tileRow, 0, K_), qgElems);
-                CopyVectorIn(kgRefRow, gk_, KVOffset(b, hv, start + curT - 1, 0, K_),
-                             static_cast<uint64_t>(K_));
-                CopyRowsIn(kgTyped, k_, QOffset(b, kgHead, start + tileRow, 0), rows, K_,
-                           inputSequenceMajor_ ? H_ * K_ : K_);
-                SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
-                WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
-                // 复用 post-wu 已调优的 regbase 实现（单循环内 load/compute/store），
-                // 取代逐行 Sub + 全局 Exp 链；数值语义（2^(ref-gate)、LN2 缩放、指数夹取、
-                // 输出类型夹取与舍入）与向量展开一致。
-                KdaRegbaseKg::ComputePostKdaKgRegbase<T, float>(
-                    (__ubuf__ T *)reinterpret_cast<uint64_t>(kgTyped.GetPhyAddr()),
-                    (__ubuf__ float *)reinterpret_cast<uint64_t>(kgGateRows.GetPhyAddr()),
-                    (__ubuf__ float *)reinterpret_cast<uint64_t>(kgRefRow.GetPhyAddr()),
-                    static_cast<uint16_t>(rows), static_cast<uint16_t>(K_));
-                PipeBarrier<PIPE_V>();
-                SetFlag<HardEvent::V_MTE3>(vToMte3Event_);
-                WaitFlag<HardEvent::V_MTE3>(vToMte3Event_);
-                CopyVectorOut(finalKg_, KVOffset(b, hv, start + tileRow, 0, K_), kgTyped,
-                              qgElems);
-                SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Events_[0]);
-                WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Events_[0]);
+                // Head-pair mode (subBlockNum == 1) already exported exact finalKg = k * 2^(gk_last - gk)
+                // directly from live registers in PrepareScoreFactorsBulk; skip the 48.5 KiB GM re-read
+                // + RegBase Exp recompute + 16 KiB GM overwrite here, retaining fallback for odd HV.
+                if (subBlockNum != 1) {
+                    const uint64_t kgHead = hv / (HV_ / H_);
+                    LocalTensor<float> kgArena = arena[2 * matrixElems + qgElems];
+                    LocalTensor<float> kgGateRows = kgArena;
+                    LocalTensor<float> kgRefRow = kgGateRows[qgElems];
+                    // typedBase 已按 float 视图偏移，T 与 float 的别名区不能重叠。
+                    const uint64_t kgTypedOffset =
+                        (3 * qgElems + K_) * (sizeof(float) / sizeof(T));
+                    LocalTensor<T> kgTyped = typedBase[kgTypedOffset];
+                    CopyVectorIn(kgGateRows, gk_, KVOffset(b, hv, start + tileRow, 0, K_), qgElems);
+                    CopyVectorIn(kgRefRow, gk_, KVOffset(b, hv, start + curT - 1, 0, K_),
+                                 static_cast<uint64_t>(K_));
+                    CopyRowsIn(kgTyped, k_, QOffset(b, kgHead, start + tileRow, 0), rows, K_,
+                               inputSequenceMajor_ ? H_ * K_ : K_);
+                    SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
+                    WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
+                    KdaRegbaseKg::ComputePostKdaKgRegbase<T, float>(
+                        (__ubuf__ T *)reinterpret_cast<uint64_t>(kgTyped.GetPhyAddr()),
+                        (__ubuf__ float *)reinterpret_cast<uint64_t>(kgGateRows.GetPhyAddr()),
+                        (__ubuf__ float *)reinterpret_cast<uint64_t>(kgRefRow.GetPhyAddr()),
+                        static_cast<uint16_t>(rows), static_cast<uint16_t>(K_));
+                    PipeBarrier<PIPE_V>();
+                    SetFlag<HardEvent::V_MTE3>(vToMte3Event_);
+                    WaitFlag<HardEvent::V_MTE3>(vToMte3Event_);
+                    CopyVectorOut(finalKg_, KVOffset(b, hv, start + tileRow, 0, K_), kgTyped,
+                                  qgElems);
+                    SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Events_[0]);
+                    WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Events_[0]);
+                }
             }
 #endif
 
