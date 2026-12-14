@@ -397,6 +397,12 @@ ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *context)
         shape.vHeads <= (blockDim / 2) / seqNum &&
         splitValueEnv != nullptr && std::strcmp(splitValueEnv, "1") == 0;
     tiling.set_splitFwdHValue(splitFwdHValue);
+    const char *skipKgEnv = std::getenv("FLA_KDA_V1_SKIP_REDUNDANT_KG");
+    const bool skipRedundantKg = isAscend950 &&
+        (skipKgEnv == nullptr || skipKgEnv[0] == '\0' ||
+         (std::strcmp(skipKgEnv, "0") != 0 && std::strcmp(skipKgEnv, "false") != 0 &&
+          std::strcmp(skipKgEnv, "False") != 0 && std::strcmp(skipKgEnv, "FALSE") != 0));
+    tiling.set_skipRedundantKg(skipRedundantKg);
     if (stage == KDA_STAGE_FWD_H) {
         OP_LOGD(context->GetNodeName(), "FwdH splitFwdHValue=%d", static_cast<int>(splitFwdHValue));
     }

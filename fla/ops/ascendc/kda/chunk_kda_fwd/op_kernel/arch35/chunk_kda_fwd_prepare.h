@@ -914,6 +914,7 @@ public:
         hasDtBias_ = tiling.hasDtBias;
         lowerBound_ = tiling.lowerBound;
         storeQG_ = storeQG;
+        skipRedundantKg_ = tiling.skipRedundantKg;
         usedCoreNum_ = tiling.prepareUsedCoreNum;
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
         if constexpr (SAFE_GATE && !IsSameType<T, float>::value) {
@@ -1645,7 +1646,9 @@ private:
             SAFE_GATE && COMPILE_BT == 64 && COMPILE_K == 128 && COMPILE_V == 128;
         LocalTensor<float> finalRefFp32 = exp2Buf_.Get<float>()[K_];
         if constexpr (exportFinalKg) {
-            LoadGateScoreRef(finalRefFp32, b, hv, finalRefToken);
+            if (!skipRedundantKg_) {
+                LoadGateScoreRef(finalRefFp32, b, hv, finalRefToken);
+            }
         }
 #endif
 
@@ -1741,17 +1744,19 @@ private:
                     static_cast<uint16_t>(tileRows), static_cast<uint16_t>(K_),
                     static_cast<uint16_t>(tileRows));
                 if constexpr (exportFinalKg) {
-                    // vTyped remains an input to the fused direct-V write. Produce finalKg only
-                    // after that call completes so its writeback cannot race the first V load.
-                    // The typed helper also keeps BF16 finalKg within the score-safe exp range.
-                    PipeBarrier<PIPE_V>();
-                    PrepareKdaGateKgRegbase<T, T, GK_T, true>(
-                        (__ubuf__ T *)reinterpret_cast<uint64_t>(vTyped.GetPhyAddr()),
-                        (__ubuf__ T *)reinterpret_cast<uint64_t>(kTyped.GetPhyAddr()),
-                        (__ubuf__ GK_T *)reinterpret_cast<uint64_t>(gateTyped.GetPhyAddr()),
-                        (__ubuf__ float *)reinterpret_cast<uint64_t>(finalRefFp32.GetPhyAddr()),
-                        static_cast<uint16_t>(tileRows), static_cast<uint16_t>(K_),
-                        static_cast<uint16_t>(tileRows));
+                    if (!skipRedundantKg_) {
+                        // vTyped remains an input to the fused direct-V write. Produce finalKg only
+                        // after that call completes so its writeback cannot race the first V load.
+                        // The typed helper also keeps BF16 finalKg within the score-safe exp range.
+                        PipeBarrier<PIPE_V>();
+                        PrepareKdaGateKgRegbase<T, T, GK_T, true>(
+                            (__ubuf__ T *)reinterpret_cast<uint64_t>(vTyped.GetPhyAddr()),
+                            (__ubuf__ T *)reinterpret_cast<uint64_t>(kTyped.GetPhyAddr()),
+                            (__ubuf__ GK_T *)reinterpret_cast<uint64_t>(gateTyped.GetPhyAddr()),
+                            (__ubuf__ float *)reinterpret_cast<uint64_t>(finalRefFp32.GetPhyAddr()),
+                            static_cast<uint16_t>(tileRows), static_cast<uint16_t>(K_),
+                            static_cast<uint16_t>(tileRows));
+                    }
                 }
             } else {
                 PrepareKdaGateQwRegbase<T, SCORE_T, GK_T, true>(
@@ -1849,7 +1854,9 @@ private:
                 CopyVectorOut(vNew_, KVOffset(b, hv, start + tileRow, 0, V_), directV,
                               tileRows * V_);
                 if constexpr (exportFinalKg) {
-                    CopyVectorOut(finalKg_, KVOffset(b, hv, start + tileRow, 0, K_), vTyped, elems);
+                    if (!skipRedundantKg_) {
+                        CopyVectorOut(finalKg_, KVOffset(b, hv, start + tileRow, 0, K_), vTyped, elems);
+                    }
                 }
 #endif
             SignalGateOutputDone();
@@ -5149,6 +5156,7 @@ private:
     bool hasALog_ = false;
     bool hasDtBias_ = false;
     bool storeQG_ = true;
+    bool skipRedundantKg_ = false;
     float lowerBound_ = -5.0f;
     uint64_t usedCoreNum_ = 1;
     uint64_t solveCoreIdx_ = 0;

@@ -236,7 +236,11 @@ __aicore__ inline void RunFwdH(
         addresses.kg, addresses.w, addresses.u, addresses.gk, addresses.gk,
         initialState, cuSeqlens, chunkIndices, addresses.h, addresses.vNew,
         addresses.finalState, fwdHTiling,
-        userWorkspace + tiling.fwdHWorkspaceBaseOffset);
+        userWorkspace + tiling.fwdHWorkspaceBaseOffset
+#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+        , tiling.skipRedundantKg
+#endif
+    );
     stateOp.Process();
 }
 

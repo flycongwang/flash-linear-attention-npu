@@ -263,7 +263,8 @@ public:
         bool cube1AlreadyWaited,
         bool useDirectFp32Ub,
         uint64_t directUbFreeFlagBegin,
-        uint64_t directUbReadyFlagBegin
+        uint64_t directUbReadyFlagBegin,
+        bool skipKGatedCopy = false
     )
     {
         static constexpr uint32_t ROW_TILE = 16;
@@ -394,7 +395,7 @@ public:
             AscendC::DataCopy(vnewdecayOutput[l1Addr], vNewDecayUbTensor, intriParams);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1 + pingpongFlag);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1 + pingpongFlag);
-            if constexpr (!kGated) {
+            if (!kGated || skipKGatedCopy) {
                 Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vec1Done);
             }
 
@@ -411,19 +412,21 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag);
 
             if constexpr (kGated) {
-                AscendC::GlobalTensor<VElementOutput> kInputThisSubBlock = kInput[rowBegin * nkActual];
-                AscendC::GlobalTensor<VElementOutput> kDecayWorkspaceThisSubBlock = kDecayWorkspace[rowBegin * nkActual];
-                // KDA passes kg = k * exp2(g_last - gk). Keep that decay exactly once.
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag);
-                AscendC::DataCopy(vNewOutputUbTensor, kInputThisSubBlock,
-                                  mActualThisSubBlock * nkActual);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1 + pingpongFlag);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1 + pingpongFlag);
-                AscendC::DataCopy(kDecayWorkspaceThisSubBlock, vNewOutputUbTensor,
-                                  mActualThisSubBlock * nkActual);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag);
+                if (!skipKGatedCopy) {
+                    AscendC::GlobalTensor<VElementOutput> kInputThisSubBlock = kInput[rowBegin * nkActual];
+                    AscendC::GlobalTensor<VElementOutput> kDecayWorkspaceThisSubBlock = kDecayWorkspace[rowBegin * nkActual];
+                    // KDA passes kg = k * exp2(g_last - gk). Keep that decay exactly once.
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag);
+                    AscendC::DataCopy(vNewOutputUbTensor, kInputThisSubBlock,
+                                      mActualThisSubBlock * nkActual);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1 + pingpongFlag);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1 + pingpongFlag);
+                    AscendC::DataCopy(kDecayWorkspaceThisSubBlock, vNewOutputUbTensor,
+                                      mActualThisSubBlock * nkActual);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag);
 
-                Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vec1Done);
+                    Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vec1Done);
+                }
             }
             if (useDirectFp32Ub) {
                 uint32_t directUbSlot = isPing ? 0 : 1;
@@ -508,7 +511,7 @@ public:
             AscendC::DataCopy(vnewdecayOutput[l1Addr], vNewDecayUbTensor, intriParams);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1 + pingpongFlag);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1 + pingpongFlag);
-            if constexpr (!kGated) {
+            if (!kGated || skipKGatedCopy) {
                 if (rowStart + rowsThisTile >= rowEnd) {
                     Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vec1Done);
                 }
@@ -525,22 +528,24 @@ public:
         }
 
         if constexpr (kGated) {
-            uint32_t mActualThisSubBlock = rowEnd - rowBegin;
-            for (uint32_t rowOffset = 0; rowOffset < mActualThisSubBlock; rowOffset += ROW_TILE) {
-                uint32_t rowsThisTile = Min(ROW_TILE, mActualThisSubBlock - rowOffset);
-                uint32_t row = rowBegin + rowOffset;
-                AscendC::GlobalTensor<VElementOutput> kInputThisTile = kInput[row * nkActual];
-                AscendC::GlobalTensor<VElementOutput> kDecayWorkspaceThisTile =
-                    kDecayWorkspace[row * nkActual];
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag);
-                CopyGmToUb(vNewOutputUbTensor, kInputThisTile, rowsThisTile, nkActual, nkActual);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1 + pingpongFlag);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1 + pingpongFlag);
-                CopyUbToGm(kDecayWorkspaceThisTile, vNewOutputUbTensor,
-                           rowsThisTile, nkActual, nkActual);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag);
+            if (!skipKGatedCopy) {
+                uint32_t mActualThisSubBlock = rowEnd - rowBegin;
+                for (uint32_t rowOffset = 0; rowOffset < mActualThisSubBlock; rowOffset += ROW_TILE) {
+                    uint32_t rowsThisTile = Min(ROW_TILE, mActualThisSubBlock - rowOffset);
+                    uint32_t row = rowBegin + rowOffset;
+                    AscendC::GlobalTensor<VElementOutput> kInputThisTile = kInput[row * nkActual];
+                    AscendC::GlobalTensor<VElementOutput> kDecayWorkspaceThisTile =
+                        kDecayWorkspace[row * nkActual];
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag);
+                    CopyGmToUb(vNewOutputUbTensor, kInputThisTile, rowsThisTile, nkActual, nkActual);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1 + pingpongFlag);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1 + pingpongFlag);
+                    CopyUbToGm(kDecayWorkspaceThisTile, vNewOutputUbTensor,
+                               rowsThisTile, nkActual, nkActual);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag);
+                }
+                Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vec1Done);
             }
-            Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(vec1Done);
         }
 
         if (rowBegin < rowEnd) {

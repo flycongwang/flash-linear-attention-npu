@@ -191,6 +191,7 @@ public:
     uint32_t numSeqWorkspaceOffset;
     uint32_t numChunksWorkspaceOffset;
     uint32_t kDecayWorkspaceOffset;
+    bool directKGatedRead = false;
     bool useDirectFp32Ub;
 
     AscendC::GlobalTensor<ElementK> gmK;
@@ -296,7 +297,9 @@ public:
     __aicore__ inline void InitFromData(
         GM_ADDR k, GM_ADDR w, GM_ADDR u, GM_ADDR g, GM_ADDR gk, GM_ADDR inital_state,
         GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR h, GM_ADDR v_new,
-        GM_ADDR final_state, const TilingData& tilingData, GM_ADDR user) {
+        GM_ADDR final_state, const TilingData& tilingData, GM_ADDR user,
+        bool enableDirectKGatedRead = false) {
+        directKGatedRead = kGated && enableDirectKGatedRead;
         batch = tilingData.batch;
         seqlen = tilingData.seqlen;
         kNumHead = tilingData.kNumHead;
@@ -468,7 +471,9 @@ public:
             for (uint32_t tokenRow = 0; tokenRow < offsets.blockTokens; ++tokenRow) {
                 AscendC::DataCopy(
                     weightInputUb,
-                    gmKDecayWorkspace[offsets.kDecayWorkOffset + tokenRow * kHeadDim],
+                    (kGated && !directKGatedRead)
+                        ? gmKDecayWorkspace[offsets.kDecayWorkOffset + tokenRow * kHeadDim]
+                        : gmK[offsets.wkOffset + tokenRow * kHeadDim],
                     kHeadDim);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(tailEventId);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(tailEventId);
@@ -684,9 +689,10 @@ public:
                                         cubeBlockScheduler.cube2Done[streamId]);
                                     continue;
                                 }
-                                int64_t cube2OffsetK = kGated ? cube2Offsets.kDecayWorkOffset : cube2Offsets.wkOffset;
+                                const bool useKDecayWs = kGated && !directKGatedRead;
+                                int64_t cube2OffsetK = useKDecayWs ? cube2Offsets.kDecayWorkOffset : cube2Offsets.wkOffset;
                                 int64_t cube2OffsetVwork = cube2Offsets.vWorkOffset;
-                                auto tensorK = kGated
+                                auto tensorK = useKDecayWs
                                     ? tla::MakeTensor(gmKDecayWorkspace[cube2OffsetK], kLayout, Catlass::Arch::PositionGM{})
                                     : tla::MakeTensor(gmK[cube2OffsetK], kLayout, Catlass::Arch::PositionGM{});
                                 auto vUpdateLayout = tla::MakeLayout<ElementVUpdate, LayoutVUpdate>(cube2Offsets.blockTokens, cube2Offsets.vBlockDim);
@@ -723,10 +729,11 @@ public:
                             Arch::CrossCoreWaitFlag(cubeBlockScheduler.vec1Done[streamId]);
 
                             if (cubeBlockScheduler.NeedProcessStage2(stream)) {
-                                int64_t cube2OffsetK = kGated
+                                const bool useKDecayWs = kGated && !directKGatedRead;
+                                int64_t cube2OffsetK = useKDecayWs
                                     ? cube2Offsets.kDecayWorkOffset
                                     : cube2Offsets.wkOffset;
-                                auto tensorK = kGated
+                                auto tensorK = useKDecayWs
                                     ? tla::MakeTensor(
                                           gmKDecayWorkspace[cube2OffsetK], kLayout,
                                           Catlass::Arch::PositionGM{})
@@ -789,9 +796,10 @@ public:
                                     continue;
                                 }
                                 // step 3: h[i+1] = k.T @ v_work
-                                int64_t cube2OffsetK = kGated ? cube2Offsets.kDecayWorkOffset : cube2Offsets.wkOffset;
+                                const bool useKDecayWs = kGated && !directKGatedRead;
+                                int64_t cube2OffsetK = useKDecayWs ? cube2Offsets.kDecayWorkOffset : cube2Offsets.wkOffset;
                                 int64_t cube2OffsetVwork = cube2Offsets.vWorkOffset;
-                                auto tensorK = kGated
+                                auto tensorK = useKDecayWs
                                     ? tla::MakeTensor(gmKDecayWorkspace[cube2OffsetK], kLayout, Catlass::Arch::PositionGM{})
                                     : tla::MakeTensor(gmK[cube2OffsetK], kLayout, Catlass::Arch::PositionGM{});
                                 auto vUpdateLayout = tla::MakeLayout<ElementVUpdate, LayoutVUpdate>(cube2Offsets.blockTokens, cube2Offsets.vBlockDim);
@@ -1025,7 +1033,7 @@ public:
                             vecBlockScheduler.cube1Done[streamId], vecBlockScheduler.vec1Done[streamId],
                             vec1Offsets.isInitialState, vec1Offsets.isFinalState, storeFinalState,
                             waitWsFromMte3, (i == 0), tailVectorPath, useDirectForTask,
-                            DIRECT_UB_FREE_FLAG_BEGIN, DIRECT_UB_READY_FLAG_BEGIN
+                            DIRECT_UB_FREE_FLAG_BEGIN, DIRECT_UB_READY_FLAG_BEGIN, directKGatedRead
                         );
                         if (storeFinalState && std::is_same<ElementFinalState, float>::value) {
                             event0FromMte3[streamId] = false;
