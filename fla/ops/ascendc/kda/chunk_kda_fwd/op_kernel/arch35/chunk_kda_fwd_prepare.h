@@ -2497,9 +2497,9 @@ private:
     }
 
     template <uint32_t N>
-    __aicore__ inline void PrefetchRawAqkAkkHeadPairArch35(
-        uint64_t rowBegin, uint64_t scoreSlotBase, uint32_t l1BaseOffset,
-        TEventID readyEvent)
+    __aicore__ inline void PrefetchRawAqkAkkHeadPairLaneArch35(
+        Catlass::Arch::Resource<KdaArchTag> &resource,
+        uint64_t rowBegin, uint64_t scoreSlot, uint32_t l1LaneOffset)
     {
         using ElementA = SCORE_T;
         using ElementB = SCORE_T;
@@ -2518,61 +2518,78 @@ private:
         constexpr uint32_t n = N;
         constexpr uint32_t k = 128;
         constexpr uint32_t l1ABytes = packedRows * k * sizeof(ElementA);
-        constexpr uint32_t l1BBytes = k * n * sizeof(ElementB);
-        constexpr uint32_t l1LaneBytes = l1ABytes + l1BBytes;
         static_assert(scoreRows == 32 && packedRows == 64);
         static_assert(N == 32 || N == 64);
 
-        Catlass::Arch::Resource<KdaArchTag> resource;
         auto layoutA = tla::MakeLayout<ElementA, LayoutTagA>(BT_, K_);
         auto layoutB = tla::MakeLayout<ElementB, LayoutTagB>(K_, BT_);
         auto layoutL1A = tla::MakeLayout<ElementA, LayoutTagL1A>(packedRows, k);
         auto layoutL1B = tla::MakeLayout<ElementB, LayoutTagL1B>(k, n);
 
-        for (uint64_t lane = 0; lane < KDA_SCORE_LANES; ++lane) {
-            const uint64_t scoreSlot = scoreSlotBase + lane;
-            LocalTensor<ElementA> l1A = resource.l1Buf.template GetBufferByByte<ElementA>(
-                l1BaseOffset + static_cast<uint32_t>(lane) * l1LaneBytes);
-            LocalTensor<ElementB> l1B = resource.l1Buf.template GetBufferByByte<ElementB>(
-                l1BaseOffset + static_cast<uint32_t>(lane) * l1LaneBytes + l1ABytes);
-            auto tensorL1A = tla::MakeTensor(
-                l1A, layoutL1A, Catlass::Arch::PositionL1{});
-            auto tensorL1B = tla::MakeTensor(
-                l1B, layoutL1B, Catlass::Arch::PositionL1{});
-            auto tileL1AQ = GetTile(
-                tensorL1A, tla::MakeCoord(0, 0), tla::MakeShape(scoreRows, k));
-            auto tileL1AK = GetTile(
-                tensorL1A, tla::MakeCoord(scoreRows, 0), tla::MakeShape(scoreRows, k));
+        LocalTensor<ElementA> l1A = resource.l1Buf.template GetBufferByByte<ElementA>(
+            l1LaneOffset);
+        LocalTensor<ElementB> l1B = resource.l1Buf.template GetBufferByByte<ElementB>(
+            l1LaneOffset + l1ABytes);
+        auto tensorL1A = tla::MakeTensor(
+            l1A, layoutL1A, Catlass::Arch::PositionL1{});
+        auto tensorL1B = tla::MakeTensor(
+            l1B, layoutL1B, Catlass::Arch::PositionL1{});
+        auto tileL1AQ = GetTile(
+            tensorL1A, tla::MakeCoord(0, 0), tla::MakeShape(scoreRows, k));
+        auto tileL1AK = GetTile(
+            tensorL1A, tla::MakeCoord(scoreRows, 0), tla::MakeShape(scoreRows, k));
 
-            auto tensorQPos = tla::MakeTensor(
-                scoreWorkspace_[ScoreScratchOffset(scoreSlot, KDA_SCORE_SCRATCH_QG)],
-                layoutA, Catlass::Arch::PositionGM{});
-            auto tensorKPos = tla::MakeTensor(
-                scoreWorkspace_[ScoreScratchOffset(scoreSlot, KDA_SCORE_SCRATCH_W)],
-                layoutA, Catlass::Arch::PositionGM{});
-            auto tensorKNeg = tla::MakeTensor(
-                scoreWorkspace_[ScoreScratchOffset(scoreSlot, KDA_SCORE_SCRATCH_KG)],
-                layoutB, Catlass::Arch::PositionGM{});
-            auto blockQPos = GetTile(
-                tensorQPos, tla::MakeCoord(rowBegin, 0), tla::MakeShape(scoreRows, k));
-            auto blockKPos = GetTile(
-                tensorKPos, tla::MakeCoord(rowBegin, 0), tla::MakeShape(scoreRows, k));
-            auto blockKNeg = GetTile(
-                tensorKNeg, tla::MakeCoord(0, 0), tla::MakeShape(k, n));
-            using CopyGmToL1A = typename TileCopy::template CopyGmToL1A<decltype(blockQPos)>;
-            using CopyGmToL1B = typename TileCopy::template CopyGmToL1B<decltype(blockKNeg)>;
-            CopyGmToL1A copyGmToL1A;
-            CopyGmToL1B copyGmToL1B;
-            copyGmToL1A(tileL1AQ, blockQPos);
-            copyGmToL1A(tileL1AK, blockKPos);
-            copyGmToL1B(tensorL1B, blockKNeg);
+        auto tensorQPos = tla::MakeTensor(
+            scoreWorkspace_[ScoreScratchOffset(scoreSlot, KDA_SCORE_SCRATCH_QG)],
+            layoutA, Catlass::Arch::PositionGM{});
+        auto tensorKPos = tla::MakeTensor(
+            scoreWorkspace_[ScoreScratchOffset(scoreSlot, KDA_SCORE_SCRATCH_W)],
+            layoutA, Catlass::Arch::PositionGM{});
+        auto tensorKNeg = tla::MakeTensor(
+            scoreWorkspace_[ScoreScratchOffset(scoreSlot, KDA_SCORE_SCRATCH_KG)],
+            layoutB, Catlass::Arch::PositionGM{});
+        auto blockQPos = GetTile(
+            tensorQPos, tla::MakeCoord(rowBegin, 0), tla::MakeShape(scoreRows, k));
+        auto blockKPos = GetTile(
+            tensorKPos, tla::MakeCoord(rowBegin, 0), tla::MakeShape(scoreRows, k));
+        auto blockKNeg = GetTile(
+            tensorKNeg, tla::MakeCoord(0, 0), tla::MakeShape(k, n));
+        using CopyGmToL1A = typename TileCopy::template CopyGmToL1A<decltype(blockQPos)>;
+        using CopyGmToL1B = typename TileCopy::template CopyGmToL1B<decltype(blockKNeg)>;
+        CopyGmToL1A copyGmToL1A;
+        CopyGmToL1B copyGmToL1B;
+        copyGmToL1A(tileL1AQ, blockQPos);
+        copyGmToL1A(tileL1AK, blockKPos);
+        copyGmToL1B(tensorL1B, blockKNeg);
+    }
+
+    template <uint32_t N>
+    __aicore__ inline void PrefetchRawAqkAkkHeadPairArch35(
+        uint64_t rowBegin, uint64_t scoreSlotBase, uint32_t l1BaseOffset,
+        TEventID readyEvent)
+    {
+        using ElementA = SCORE_T;
+        using ElementB = SCORE_T;
+        constexpr uint32_t scoreRows = KDA_SAFE_SCORE_REF_BC;
+        constexpr uint32_t packedRows = scoreRows * 2;
+        constexpr uint32_t k = 128;
+        constexpr uint32_t l1ABytes = packedRows * k * sizeof(ElementA);
+        constexpr uint32_t l1BBytes = k * N * sizeof(ElementB);
+        constexpr uint32_t l1LaneBytes = l1ABytes + l1BBytes;
+
+        Catlass::Arch::Resource<KdaArchTag> resource;
+        for (uint64_t lane = 0; lane < KDA_SCORE_LANES; ++lane) {
+            PrefetchRawAqkAkkHeadPairLaneArch35<N>(
+                resource, rowBegin, scoreSlotBase + lane,
+                l1BaseOffset + static_cast<uint32_t>(lane) * l1LaneBytes);
         }
         SetFlag<HardEvent::MTE2_MTE1>(readyEvent);
     }
 
-    template <uint32_t N>
+    template <uint32_t N, bool WAIT_PREV_FIX = false, bool DRAIN_FIX = true>
     __aicore__ inline void ComputeRawAqkAkkCubeStableHeadPairDirectUbArch35(
-        uint64_t rowBegin, uint64_t scoreSlotBase, uint32_t directSlot)
+        uint64_t rowBegin, uint64_t scoreSlotBase, uint32_t directSlot,
+        uint32_t l1BaseOffset = 0)
     {
         using ElementA = SCORE_T;
         using ElementB = SCORE_T;
@@ -2605,11 +2622,16 @@ private:
         static_assert(scoreRows == 32 && packedRows == 64);
         static_assert(N == 32 || N == 64);
 
-        PrefetchRawAqkAkkHeadPairArch35<N>(
-            rowBegin, scoreSlotBase, 0, KDA_ARCH35_SCORE_EVENT);
-        WaitFlag<HardEvent::MTE2_MTE1>(KDA_ARCH35_SCORE_EVENT);
-
         Catlass::Arch::Resource<KdaArchTag> resource;
+        // Split MTE2->MTE1 per lane so lane 0 MTE1/M overlaps lane 1 GM->L1 prefetch,
+        // and place block 0 [0, 48 KiB) / block 1 [48 KiB, 112 KiB) in disjoint L1 slots.
+        PrefetchRawAqkAkkHeadPairLaneArch35<N>(
+            resource, rowBegin, scoreSlotBase, l1BaseOffset);
+        SetFlag<HardEvent::MTE2_MTE1>(KDA_ARCH35_SCORE_EVENT);
+        PrefetchRawAqkAkkHeadPairLaneArch35<N>(
+            resource, rowBegin, scoreSlotBase + 1, l1BaseOffset + l1LaneBytes);
+        SetFlag<HardEvent::MTE2_MTE1>(KDA_ARCH35_SCORE_W_EVENT);
+
         auto layoutL1A = tla::MakeLayout<ElementA, LayoutTagL1A>(packedRows, k);
         auto layoutL1B = tla::MakeLayout<ElementB, LayoutTagL1B>(k, n);
 
@@ -2662,13 +2684,14 @@ private:
         TileMmad tileMmad;
 
         LocalTensor<ElementA> l1A0 =
-            resource.l1Buf.template GetBufferByByte<ElementA>(0);
+            resource.l1Buf.template GetBufferByByte<ElementA>(l1BaseOffset);
         LocalTensor<ElementA> l1A1 =
-            resource.l1Buf.template GetBufferByByte<ElementA>(l1LaneBytes);
+            resource.l1Buf.template GetBufferByByte<ElementA>(l1BaseOffset + l1LaneBytes);
         LocalTensor<ElementB> l1B0 =
-            resource.l1Buf.template GetBufferByByte<ElementB>(l1ABytes);
+            resource.l1Buf.template GetBufferByByte<ElementB>(l1BaseOffset + l1ABytes);
         LocalTensor<ElementB> l1B1 =
-            resource.l1Buf.template GetBufferByByte<ElementB>(l1LaneBytes + l1ABytes);
+            resource.l1Buf.template GetBufferByByte<ElementB>(
+                l1BaseOffset + l1LaneBytes + l1ABytes);
         auto tensorL1A0 = tla::MakeTensor(l1A0, layoutL1A, Catlass::Arch::PositionL1{});
         auto tensorL1A1 = tla::MakeTensor(l1A1, layoutL1A, Catlass::Arch::PositionL1{});
         auto tensorL1B0 = tla::MakeTensor(l1B0, layoutL1B, Catlass::Arch::PositionL1{});
@@ -2700,16 +2723,45 @@ private:
             typename DirectTileCopy::template CopyL0CToDst<decltype(blockDirectAqk)>;
         CopyL0CToDirectUb copyL0CToDirectUb;
 
+        // Issue lane 0 MTE1 + MMAD while lane 1 GM->L1 prefetch is in flight, then issue
+        // lane 1 MTE1 + MMAD before lane 0 Fixpipe/CrossCoreWaitFlag so Cube M never stalls
+        // behind AIV0's FREE flag or Fixpipe drain (l0A0/B0/C0 and l0A1/B1/C1 are disjoint).
+        if constexpr (WAIT_PREV_FIX) {
+            WaitFlag<HardEvent::M_MTE1>(KDA_ARCH35_SCORE_EVENT);
+        }
+        WaitFlag<HardEvent::MTE2_MTE1>(KDA_ARCH35_SCORE_EVENT);
         copyL1ToL0A(tileL0A0, tileL1A0);
         copyL1ToL0B(tileL0B0, tileL1B0);
         SetFlag<HardEvent::MTE1_M>(KDA_ARCH35_SCORE_EVENT);
+
+        WaitFlag<HardEvent::MTE1_M>(KDA_ARCH35_SCORE_EVENT);
+        if constexpr (WAIT_PREV_FIX) {
+            WaitFlag<HardEvent::FIX_M>(KDA_ARCH35_SCORE_EVENT);
+        }
+        tileMmad(tileL0C0, tileL0A0, tileL0B0, packedRows, n, k, true, 0);
+        if constexpr (!DRAIN_FIX) {
+            SetFlag<HardEvent::M_MTE1>(KDA_ARCH35_SCORE_EVENT);
+        }
+        SetFlag<HardEvent::M_FIX>(KDA_ARCH35_SCORE_EVENT);
+
+        if constexpr (WAIT_PREV_FIX) {
+            WaitFlag<HardEvent::M_MTE1>(KDA_ARCH35_SCORE_W_EVENT);
+        }
+        WaitFlag<HardEvent::MTE2_MTE1>(KDA_ARCH35_SCORE_W_EVENT);
         copyL1ToL0A(tileL0A1, tileL1A1);
         copyL1ToL0B(tileL0B1, tileL1B1);
         SetFlag<HardEvent::MTE1_M>(KDA_ARCH35_SCORE_W_EVENT);
 
-        WaitFlag<HardEvent::MTE1_M>(KDA_ARCH35_SCORE_EVENT);
-        tileMmad(tileL0C0, tileL0A0, tileL0B0, packedRows, n, k, true, 0);
-        SetFlag<HardEvent::M_FIX>(KDA_ARCH35_SCORE_EVENT);
+        WaitFlag<HardEvent::MTE1_M>(KDA_ARCH35_SCORE_W_EVENT);
+        if constexpr (WAIT_PREV_FIX) {
+            WaitFlag<HardEvent::FIX_M>(KDA_ARCH35_SCORE_W_EVENT);
+        }
+        tileMmad(tileL0C1, tileL0A1, tileL0B1, packedRows, n, k, true, 0);
+        if constexpr (!DRAIN_FIX) {
+            SetFlag<HardEvent::M_MTE1>(KDA_ARCH35_SCORE_W_EVENT);
+        }
+        SetFlag<HardEvent::M_FIX>(KDA_ARCH35_SCORE_W_EVENT);
+
         WaitFlag<HardEvent::M_FIX>(KDA_ARCH35_SCORE_EVENT);
         const uint64_t flagOffset0 = directSlot;
         CrossCoreWaitFlag<0x4, PIPE_FIX>(KDA_DIRECT_SCORE_FREE_FLAG + flagOffset0);
@@ -2720,9 +2772,6 @@ private:
         CrossCoreSetFlag<0x4, PIPE_FIX>(KDA_DIRECT_SCORE_READY_FLAG + flagOffset0);
         SetFlag<HardEvent::FIX_M>(KDA_ARCH35_SCORE_EVENT);
 
-        WaitFlag<HardEvent::MTE1_M>(KDA_ARCH35_SCORE_W_EVENT);
-        tileMmad(tileL0C1, tileL0A1, tileL0B1, packedRows, n, k, true, 0);
-        SetFlag<HardEvent::M_FIX>(KDA_ARCH35_SCORE_W_EVENT);
         WaitFlag<HardEvent::M_FIX>(KDA_ARCH35_SCORE_W_EVENT);
         const uint64_t flagOffset1 =
             directSlot + KDA_DIRECT_SCORE_SUBBLOCK_FLAG_STRIDE;
@@ -2734,8 +2783,10 @@ private:
         CrossCoreSetFlag<0x4, PIPE_FIX>(KDA_DIRECT_SCORE_READY_FLAG + flagOffset1);
         SetFlag<HardEvent::FIX_M>(KDA_ARCH35_SCORE_W_EVENT);
 
-        WaitFlag<HardEvent::FIX_M>(KDA_ARCH35_SCORE_EVENT);
-        WaitFlag<HardEvent::FIX_M>(KDA_ARCH35_SCORE_W_EVENT);
+        if constexpr (DRAIN_FIX) {
+            WaitFlag<HardEvent::FIX_M>(KDA_ARCH35_SCORE_EVENT);
+            WaitFlag<HardEvent::FIX_M>(KDA_ARCH35_SCORE_W_EVENT);
+        }
     }
 
     __aicore__ inline void ComputeRawAqkAkkCubeFullArch35(
@@ -4723,13 +4774,19 @@ private:
                 if constexpr (SAFE_GATE && COMPILE_BT == 64 && COMPILE_K == 128 &&
                               COMPILE_V == 128) {
                     if (KDA_ARCH35_ENABLE_DIRECT_SCORE_UB && curT == 64 && rowCount == 32) {
+                        constexpr uint32_t kBlock0L1Bytes =
+                            KDA_SCORE_LANES * (2 * KDA_SAFE_SCORE_REF_BC * 128 + 128 * 32) *
+                            sizeof(SCORE_T);
                         uint64_t scoreSlotBase = ScoreScratchSlot(queueSlot, 0, true);
                         if (rowBegin == 0) {
-                            ComputeRawAqkAkkCubeStableHeadPairDirectUbArch35<32>(
-                                rowBegin, scoreSlotBase, static_cast<uint32_t>(block));
+                            // Overlap block 0 Fixpipe drain with block 1 MTE2/MTE1 via disjoint L1
+                            // ([0, 48 KiB) vs [48 KiB, 112 KiB)) and deferred M_MTE1/FIX_M waits.
+                            ComputeRawAqkAkkCubeStableHeadPairDirectUbArch35<32, false, false>(
+                                rowBegin, scoreSlotBase, static_cast<uint32_t>(block), 0);
                         } else {
-                            ComputeRawAqkAkkCubeStableHeadPairDirectUbArch35<64>(
-                                rowBegin, scoreSlotBase, static_cast<uint32_t>(block));
+                            ComputeRawAqkAkkCubeStableHeadPairDirectUbArch35<64, true, true>(
+                                rowBegin, scoreSlotBase, static_cast<uint32_t>(block),
+                                kBlock0L1Bytes);
                         }
                         directScoreDispatched = true;
                     }
