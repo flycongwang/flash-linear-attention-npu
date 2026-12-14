@@ -32,6 +32,7 @@ constexpr TEventID KDA_FWD_H_MTE_A_EVENT = 3;
 constexpr TEventID KDA_FWD_H_M_EVENT = 4;
 constexpr TEventID KDA_FWD_H_FIX_EVENT = 5;
 constexpr TEventID KDA_FWD_H_IO_REUSE_EVENT = 6;
+constexpr TEventID KDA_FWD_H_FIX_SLOT1_EVENT = 7;
 
 constexpr uint32_t KDA_FWD_H_CHUNK = 64;
 constexpr uint32_t KDA_FWD_H_DIM = 128;
@@ -70,6 +71,12 @@ constexpr uint32_t KDA_FWD_H_L0A_POST_OFFSET = 32 * 1024;
 constexpr uint32_t KDA_FWD_H_L0B_STATE_OFFSET = 0;
 constexpr uint32_t KDA_FWD_H_L0B_VNEW_OFFSET = 32 * 1024;
 constexpr uint32_t KDA_FWD_H_L0B_POST_OFFSET = 32 * 1024;
+
+// Experimental L0C ping-pong (C3, opt-in via RKDA_FWDH_L0C_PINGPONG=1).
+// Widest tile is 64x256 FP32 = 64 KiB; two disjoint slots fit inside A5's 256 KiB L0C.
+// Each slot owns a dedicated FIX_M event so PIPE_M can overlap slot^1 with slot's
+// Fixpipe drain while strictly preventing L0C WAR hazards across chunks and tasks.
+constexpr uint32_t KDA_FWD_H_L0C_SLOT_BYTES = 64 * 1024;
 
 constexpr uint32_t KDA_FWD_H_UB_STATE_OFFSET = 0;
 constexpr uint32_t KDA_FWD_H_UB_STATE_TYPED_OFFSET = 32 * 1024;
@@ -129,6 +136,8 @@ public:
         statePublishCount_[1] = 0;
         vnewPublishCount_[0] = 0;
         vnewPublishCount_[1] = 0;
+        l0cWriteIndex_ = 0;
+        l0cPingpong_ = tiling.l0cPingpong;
     }
 
     __aicore__ inline void Process()
@@ -300,7 +309,8 @@ private:
     template <typename DirectTileCopy, typename TensorL0C>
     __aicore__ inline void PublishDirectTile(
         TensorL0C tensorL0C, uint32_t m, uint32_t n,
-        TEventID mToFixEvent, TEventID fixToMEvent)
+        TEventID mToFixEvent, TEventID fixToMEvent,
+        bool releaseL0cForMmad = true)
     {
         auto layoutUb = tla::MakeLayout<float, LayoutRM>(m, n);
         auto tensorUb = tla::MakeTensor(
@@ -315,18 +325,49 @@ private:
         WaitFlag<HardEvent::M_FIX>(mToFixEvent);
         copyL0CToDst(tensorUb, tensorL0C);
         SetDirectReadyAic();
-        SetFlag<HardEvent::FIX_M>(fixToMEvent);
+        if (releaseL0cForMmad) {
+            SetFlag<HardEvent::FIX_M>(fixToMEvent);
+        }
     }
 
     template <typename DirectTileCopy>
     __aicore__ inline void PublishDirect(
         LocalTensor<float> l0C, uint32_t m, uint32_t n,
-        TEventID mToFixEvent, TEventID fixToMEvent)
+        TEventID mToFixEvent, TEventID fixToMEvent,
+        bool releaseL0cForMmad = true)
     {
         auto layoutL0C = tla::MakeLayoutL0C(m, n);
         auto tensorL0C = tla::MakeTensor(l0C, layoutL0C, Catlass::Arch::PositionL0C{});
         PublishDirectTile<DirectTileCopy>(
-            tensorL0C, m, n, mToFixEvent, fixToMEvent);
+            tensorL0C, m, n, mToFixEvent, fixToMEvent, releaseL0cForMmad);
+    }
+
+    __aicore__ inline uint32_t NextL0CSlot()
+    {
+        if (!l0cPingpong_) {
+            return 0;
+        }
+        return (l0cWriteIndex_++) & 1U;
+    }
+
+    __aicore__ inline LocalTensor<float> GetL0CBySlot(uint32_t slot)
+    {
+        return resource_.l0CBuf.template GetBufferByByte<float>(
+            slot * KDA_FWD_H_L0C_SLOT_BYTES);
+    }
+
+    __aicore__ inline void WaitL0CSlotReadyForMmad(uint32_t slot)
+    {
+        if (l0cPingpong_) {
+            WaitFlag<HardEvent::FIX_M>(aicFixToMEvents_[slot]);
+        }
+    }
+
+    __aicore__ inline void WaitBaselineL0CFixDone()
+    {
+        if (!l0cPingpong_) {
+            WaitFlag<HardEvent::FIX_M>(aicFixToMEvent_);
+        }
     }
 
     __aicore__ inline void PrefetchIndependentProductsAic(
@@ -437,7 +478,8 @@ private:
             KDA_FWD_H_L0A_POST_OFFSET);
         LocalTensor<T> l0B = resource_.l0BBuf.template GetBufferByByte<T>(
             KDA_FWD_H_L0B_POST_OFFSET);
-        LocalTensor<float> l0C = resource_.l0CBuf.template GetBufferByByte<float>(0);
+        const uint32_t l0cSlot = NextL0CSlot();
+        LocalTensor<float> l0C = GetL0CBySlot(l0cSlot);
 
         auto tensorL1Akk = tla::MakeTensor(
             l1Akk, tla::MakeLayout<T, LayoutTagL1A>(KDA_FWD_H_CHUNK, KDA_FWD_H_CHUNK),
@@ -485,17 +527,18 @@ private:
         CopyL1ToL0B{}(tileL0BU, tileL1U);
         SetFlag<HardEvent::MTE1_M>(aicMte1ToMEvent_);
         WaitFlag<HardEvent::MTE1_M>(aicMte1ToMEvent_);
+        WaitL0CSlotReadyForMmad(l0cSlot);
         TileMmad{}(tileL0C, tileL0A, tileL0B, KDA_FWD_H_CHUNK,
                    2 * KDA_FWD_H_DIM, KDA_FWD_H_CHUNK, true, 0);
         SetFlag<HardEvent::M_MTE1>(stateL0FreeEvent_);
         PublishDirectTile<DirectTileCopyRM>(
             tileL0CW, KDA_FWD_H_CHUNK, KDA_FWD_H_DIM,
-            aicMToFixEvent_, aicFixToMEvent_);
-        WaitFlag<HardEvent::FIX_M>(aicFixToMEvent_);
+            aicMToFixEvents_[l0cSlot], aicFixToMEvents_[l0cSlot], !l0cPingpong_);
+        WaitBaselineL0CFixDone();
         PublishDirectTile<DirectTileCopyRM>(
             tileL0CU, KDA_FWD_H_CHUNK, KDA_FWD_H_DIM,
-            aicMToFixEvent_, aicFixToMEvent_);
-        WaitFlag<HardEvent::FIX_M>(aicFixToMEvent_);
+            aicMToFixEvents_[l0cSlot], aicFixToMEvents_[l0cSlot], true);
+        WaitBaselineL0CFixDone();
     }
 
     __aicore__ inline void ComputeStateProductsAic(
@@ -520,7 +563,10 @@ private:
             KDA_FWD_H_L0A_STATE_OFFSET);
         LocalTensor<T> l0B = resource_.l0BBuf.template GetBufferByByte<T>(
             KDA_FWD_H_L0B_STATE_OFFSET);
-        LocalTensor<float> l0C = resource_.l0CBuf.template GetBufferByByte<float>(0);
+        const uint32_t l0cSlot0 = NextL0CSlot();
+        const uint32_t l0cSlot1 = NextL0CSlot();
+        LocalTensor<float> l0C0 = GetL0CBySlot(l0cSlot0);
+        LocalTensor<float> l0C1 = GetL0CBySlot(l0cSlot1);
 
         auto layoutL1A = tla::MakeLayout<T, LayoutTagL1A>(KDA_FWD_H_CHUNK, KDA_FWD_H_DIM);
         auto layoutL1B = tla::MakeLayout<T, LayoutTagL1B>(KDA_FWD_H_DIM, KDA_FWD_H_DIM);
@@ -532,7 +578,8 @@ private:
         auto tensorL1B = tla::MakeTensor(l1B, layoutL1B, Catlass::Arch::PositionL1{});
         auto tensorL0A = tla::MakeTensor(l0A, layoutL0A, Catlass::Arch::PositionL0A{});
         auto tensorL0B = tla::MakeTensor(l0B, layoutL0B, Catlass::Arch::PositionL0B{});
-        auto tensorL0C = tla::MakeTensor(l0C, layoutL0C, Catlass::Arch::PositionL0C{});
+        auto tensorL0C0 = tla::MakeTensor(l0C0, layoutL0C, Catlass::Arch::PositionL0C{});
+        auto tensorL0C1 = tla::MakeTensor(l0C1, layoutL0C, Catlass::Arch::PositionL0C{});
         auto tileL1B = GetTile(tensorL1B, tla::MakeCoord(0, 0),
                                tla::MakeShape(KDA_FWD_H_DIM, KDA_FWD_H_DIM));
         auto tileL0A = GetTile(tensorL0A, tla::MakeCoord(0, 0),
@@ -543,8 +590,10 @@ private:
                                tla::MakeShape(KDA_FWD_H_CHUNK, KDA_FWD_H_DIM));
         auto tileL0B = GetTile(tensorL0B, tla::MakeCoord(0, 0),
                                tla::MakeShape(KDA_FWD_H_DIM, KDA_FWD_H_DIM));
-        auto tileL0C = GetTile(tensorL0C, tla::MakeCoord(0, 0),
-                               tla::MakeShape(KDA_FWD_H_CHUNK, KDA_FWD_H_DIM));
+        auto tileL0C0 = GetTile(tensorL0C0, tla::MakeCoord(0, 0),
+                                tla::MakeShape(KDA_FWD_H_CHUNK, KDA_FWD_H_DIM));
+        auto tileL0C1 = GetTile(tensorL0C1, tla::MakeCoord(0, 0),
+                                tla::MakeShape(KDA_FWD_H_CHUNK, KDA_FWD_H_DIM));
 
         CopyL1ToL0A copyL1ToL0A;
         CopyL1ToL0B copyL1ToL0B;
@@ -558,26 +607,28 @@ private:
         copyL1ToL0B(tileL0B, tileL1B);
         SetFlag<HardEvent::MTE1_M>(aicMte1ToMEvent_);
         WaitFlag<HardEvent::MTE1_M>(aicMte1ToMEvent_);
-        tileMmad(tileL0C, tileL0A, tileL0B, KDA_FWD_H_CHUNK,
+        WaitL0CSlotReadyForMmad(l0cSlot0);
+        tileMmad(tileL0C0, tileL0A, tileL0B, KDA_FWD_H_CHUNK,
                  KDA_FWD_H_DIM, KDA_FWD_H_DIM, true, 0);
         SetFlag<HardEvent::M_MTE1>(stateL0FreeEvent_);
         PublishDirect<DirectTileCopyRM>(
-            l0C, KDA_FWD_H_CHUNK, KDA_FWD_H_DIM,
-            aicMToFixEvent_, aicFixToMEvent_);
+            l0C0, KDA_FWD_H_CHUNK, KDA_FWD_H_DIM,
+            aicMToFixEvents_[l0cSlot0], aicFixToMEvents_[l0cSlot0], true);
         SetL1SlotFlagAicToAiv<PIPE_FIX>(KDA_FWD_H_STATE_FREE_FLAG);
 
         WaitFlag<HardEvent::M_MTE1>(stateL0FreeEvent_);
-        WaitFlag<HardEvent::FIX_M>(aicFixToMEvent_);
+        WaitBaselineL0CFixDone();
         copyL1ToL0A(tileL0A, tileL1Q);
         SetFlag<HardEvent::MTE1_M>(aicMte1ToMEvent_);
         WaitFlag<HardEvent::MTE1_M>(aicMte1ToMEvent_);
-        tileMmad(tileL0C, tileL0A, tileL0B, KDA_FWD_H_CHUNK,
+        WaitL0CSlotReadyForMmad(l0cSlot1);
+        tileMmad(tileL0C1, tileL0A, tileL0B, KDA_FWD_H_CHUNK,
                  KDA_FWD_H_DIM, KDA_FWD_H_DIM, true, 0);
         SetFlag<HardEvent::M_MTE1>(stateL0FreeEvent_);
         PublishDirect<DirectTileCopyRM>(
-            l0C, KDA_FWD_H_CHUNK, KDA_FWD_H_DIM,
-            aicMToFixEvent_, aicFixToMEvent_);
-        WaitFlag<HardEvent::FIX_M>(aicFixToMEvent_);
+            l0C1, KDA_FWD_H_CHUNK, KDA_FWD_H_DIM,
+            aicMToFixEvents_[l0cSlot1], aicFixToMEvents_[l0cSlot1], true);
+        WaitBaselineL0CFixDone();
     }
 
     __aicore__ inline void ComputeVnewProductsAic(
@@ -608,7 +659,10 @@ private:
             KDA_FWD_H_L0A_VNEW_OFFSET);
         LocalTensor<T> l0B = resource_.l0BBuf.template GetBufferByByte<T>(
             KDA_FWD_H_L0B_VNEW_OFFSET);
-        LocalTensor<float> l0C = resource_.l0CBuf.template GetBufferByByte<float>(0);
+        const uint32_t l0cSlot0 = NextL0CSlot();
+        const uint32_t l0cSlot1 = NextL0CSlot();
+        LocalTensor<float> l0C0 = GetL0CBySlot(l0cSlot0);
+        LocalTensor<float> l0C1 = GetL0CBySlot(l0cSlot1);
 
         auto layoutL1Kg = tla::MakeLayout<T, LayoutTagL1AK>(KDA_FWD_H_DIM, KDA_FWD_H_CHUNK);
         auto layoutL1Aqk = tla::MakeLayout<T, LayoutTagL1AA>(KDA_FWD_H_CHUNK, KDA_FWD_H_CHUNK);
@@ -623,10 +677,10 @@ private:
         auto baseL0Aqk = tla::MakeTensor(l0A, layoutL0Aqk, Catlass::Arch::PositionL0A{});
         auto baseL0V = tla::MakeTensor(l0B, layoutL0V, Catlass::Arch::PositionL0B{});
         auto baseL0Update = tla::MakeTensor(
-            l0C, tla::MakeLayoutL0C(KDA_FWD_H_DIM, KDA_FWD_H_DIM),
+            l0C0, tla::MakeLayoutL0C(KDA_FWD_H_DIM, KDA_FWD_H_DIM),
             Catlass::Arch::PositionL0C{});
         auto baseL0Out = tla::MakeTensor(
-            l0C, tla::MakeLayoutL0C(KDA_FWD_H_CHUNK, KDA_FWD_H_DIM),
+            l0C1, tla::MakeLayoutL0C(KDA_FWD_H_CHUNK, KDA_FWD_H_DIM),
             Catlass::Arch::PositionL0C{});
         auto tensorL1Kg = GetTile(baseL1Kg, tla::MakeCoord(0, 0),
                                   tla::MakeShape(KDA_FWD_H_DIM, KDA_FWD_H_CHUNK));
@@ -656,16 +710,17 @@ private:
         copyL1ToL0B(tensorL0V, tensorL1V);
         SetFlag<HardEvent::MTE1_M>(aicMte1ToMEvent_);
         WaitFlag<HardEvent::MTE1_M>(aicMte1ToMEvent_);
+        WaitL0CSlotReadyForMmad(l0cSlot0);
         tileMmadK(tensorL0Update, tensorL0Kg, tensorL0V,
                   KDA_FWD_H_DIM, KDA_FWD_H_DIM, KDA_FWD_H_CHUNK, true, 0);
         SetFlag<HardEvent::M_MTE1>(vnewL0FreeEvent_);
         PublishDirect<DirectTileCopyCM>(
-            l0C, KDA_FWD_H_DIM, KDA_FWD_H_DIM,
-            aicMToFixEvent_, aicFixToMEvent_);
+            l0C0, KDA_FWD_H_DIM, KDA_FWD_H_DIM,
+            aicMToFixEvents_[l0cSlot0], aicFixToMEvents_[l0cSlot0], true);
         SetL1SlotFlagAicToAiv<PIPE_FIX>(KDA_FWD_H_VNEW_FREE_FLAG);
 
         WaitFlag<HardEvent::M_MTE1>(vnewL0FreeEvent_);
-        WaitFlag<HardEvent::FIX_M>(aicFixToMEvent_);
+        WaitBaselineL0CFixDone();
         copyL1ToL0AA(tensorL0Aqk, tensorL1Aqk);
         SetFlag<HardEvent::MTE1_MTE2>(aicL1ReuseEvents_[slot]);
         if (prefetchNext) {
@@ -673,19 +728,24 @@ private:
         }
         SetFlag<HardEvent::MTE1_M>(aicMte1ToMEvent_);
         WaitFlag<HardEvent::MTE1_M>(aicMte1ToMEvent_);
+        WaitL0CSlotReadyForMmad(l0cSlot1);
         tileMmadA(tensorL0Out, tensorL0Aqk, tensorL0V,
                   KDA_FWD_H_CHUNK, KDA_FWD_H_DIM, KDA_FWD_H_CHUNK, true, 0);
         SetFlag<HardEvent::M_MTE1>(vnewL0FreeEvent_);
         PublishDirect<DirectTileCopyRM>(
-            l0C, KDA_FWD_H_CHUNK, KDA_FWD_H_DIM,
-            aicMToFixEvent_, aicFixToMEvent_);
-        WaitFlag<HardEvent::FIX_M>(aicFixToMEvent_);
+            l0C1, KDA_FWD_H_CHUNK, KDA_FWD_H_DIM,
+            aicMToFixEvents_[l0cSlot1], aicFixToMEvents_[l0cSlot1], true);
+        WaitBaselineL0CFixDone();
     }
 
     __aicore__ inline void ProcessAic()
     {
         SetLoadDataPaddingValue<T>(static_cast<T>(0));
         SetFlag<HardEvent::M_MTE1>(stateL0FreeEvent_);
+        if (l0cPingpong_) {
+            SetFlag<HardEvent::FIX_M>(aicFixToMEvents_[0]);
+            SetFlag<HardEvent::FIX_M>(aicFixToMEvents_[1]);
+        }
         for (uint32_t slot = 0; slot < KDA_FWD_H_L1_STAGING_DEPTH; ++slot) {
             SetFlag<HardEvent::MTE1_MTE2>(aicL1ReuseEvents_[slot]);
         }
@@ -706,6 +766,10 @@ private:
                     b, hv, chunk, chunk + 1 < totalChunks_);
             }
             WaitDirectFreeAic();
+        }
+        if (l0cPingpong_) {
+            WaitFlag<HardEvent::FIX_M>(aicFixToMEvents_[0]);
+            WaitFlag<HardEvent::FIX_M>(aicFixToMEvents_[1]);
         }
         WaitFlag<HardEvent::M_MTE1>(stateL0FreeEvent_);
         for (uint32_t slot = 0; slot < KDA_FWD_H_L1_STAGING_DEPTH; ++slot) {
@@ -987,6 +1051,8 @@ private:
     TEventID aicMte1ToMEvent_ = KDA_FWD_H_M_EVENT;
     TEventID aicMToFixEvent_ = KDA_FWD_H_FIX_EVENT;
     TEventID aicFixToMEvent_ = KDA_FWD_H_FIX_EVENT;
+    TEventID aicMToFixEvents_[2] = {KDA_FWD_H_FIX_EVENT, KDA_FWD_H_FIX_SLOT1_EVENT};
+    TEventID aicFixToMEvents_[2] = {KDA_FWD_H_FIX_EVENT, KDA_FWD_H_FIX_SLOT1_EVENT};
     TEventID aivMte2ToVEvent_ = KDA_FWD_H_MTE_W_EVENT;
     TEventID aivVToMte3Event_ = KDA_FWD_H_MTE_Q_EVENT;
     TEventID aivMte3ToVEvent_ = KDA_FWD_H_MTE_B_EVENT;
@@ -1002,6 +1068,8 @@ private:
     bool storeVNew_ = false;
     bool storeH_ = false;
     bool fusePostWuIntoFwdH_ = false;
+    uint32_t l0cWriteIndex_ = 0;
+    bool l0cPingpong_ = false;
 };
 
 } // namespace KdaForward::arch35

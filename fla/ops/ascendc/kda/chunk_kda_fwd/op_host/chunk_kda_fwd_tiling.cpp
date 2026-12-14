@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include "platform/soc_spec.h"
 #include <register/op_impl_registry.h>
@@ -383,6 +384,12 @@ ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *context)
     tiling.set_hWorkspaceOffset(hWorkspaceOffset);
     tiling.set_numSeqWorkspaceOffset(numSeqWorkspaceOffset);
     tiling.set_numChunksWorkspaceOffset(numChunksWorkspaceOffset);
+    // Experimental opt-in L0C ping-pong for A5 dense FwdH (default OFF).
+    // Set RKDA_FWDH_L0C_PINGPONG=1 to enable per-slot FIX_M overlapped L0C slots.
+    const char *l0cPpEnv = std::getenv("RKDA_FWDH_L0C_PINGPONG");
+    const bool enableL0cPingpong = isAscend950 && arch35Options.useDenseFwdH &&
+        l0cPpEnv != nullptr && std::strcmp(l0cPpEnv, "1") == 0;
+    tiling.set_l0cPingpong(enableL0cPingpong);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                         context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
