@@ -153,9 +153,9 @@ __simd_callee__ inline void RecurrentKdaVFirstUpdateRows(
         ReduceSum(out0, dot0, mask);
         ReduceSum(out1, dot1, mask);
         StoreVFirstRows(target, row, s0, s1, s2, s3, mask, mask16);
-        Cast<bfloat16_t, float, TO_B16_ZERO>(packedOut, out0, first);
+        Cast<bfloat16_t, float, TO_B16_WORD>(packedOut, out0, first);
         StoreUnAlign(outputAddress, packedOut, outputStore, 1);
-        Cast<bfloat16_t, float, TO_B16_ZERO>(packedOut, out1, first);
+        Cast<bfloat16_t, float, TO_B16_WORD>(packedOut, out1, first);
         StoreUnAlign(outputAddress, packedOut, outputStore, 1);
     }
 }
@@ -239,14 +239,20 @@ __simd_callee__ inline void PredictKFirstHalf(RegTensor<float>& predictionLow,
     RegTensor<float>& predictionHigh, __ubuf__ State* source, __ubuf__ float* decayKey,
     MaskReg& mask)
 {
+    static_assert((DIM / 2) % 2 == 0, "PredictKFirstHalf requires even half-K");
     #pragma unroll 1
-    for (uint16_t keyRow = 0; keyRow < DIM / 2; ++keyRow) {
-        RegTensor<float> coefficient, stateLow, stateHigh;
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(coefficient, decayKey + keyRow);
-        LoadContiguous(stateLow, source + keyRow * DIM, mask);
-        LoadContiguous(stateHigh, source + keyRow * DIM + DIM / 2, mask);
-        MulAddDst(predictionLow, stateLow, coefficient, mask);
-        MulAddDst(predictionHigh, stateHigh, coefficient, mask);
+    for (uint16_t keyRow = 0; keyRow < DIM / 2; keyRow += 2) {
+        RegTensor<float> coeff0, coeff1, state0Low, state0High, state1Low, state1High;
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(coeff0, decayKey + keyRow);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(coeff1, decayKey + keyRow + 1);
+        LoadContiguous(state0Low, source + keyRow * DIM, mask);
+        LoadContiguous(state0High, source + keyRow * DIM + DIM / 2, mask);
+        LoadContiguous(state1Low, source + (keyRow + 1) * DIM, mask);
+        LoadContiguous(state1High, source + (keyRow + 1) * DIM + DIM / 2, mask);
+        MulAddDst(predictionLow, state0Low, coeff0, mask);
+        MulAddDst(predictionHigh, state0High, coeff0, mask);
+        MulAddDst(predictionLow, state1Low, coeff1, mask);
+        MulAddDst(predictionHigh, state1High, coeff1, mask);
     }
 }
 
@@ -256,26 +262,43 @@ __simd_callee__ inline void UpdateKFirstHalf(__ubuf__ State* target, __ubuf__ St
     RegTensor<float>& outputLow, RegTensor<float>& outputHigh,
     RegTensor<float>& query, RegTensor<float>& key, RegTensor<float>& decay, MaskReg& mask)
 {
-    RegTensor<uint32_t> coefficientLane;
-    Duplicate(coefficientLane, uint32_t(0));
+    static_assert((DIM / 2) % 2 == 0, "UpdateKFirstHalf requires even half-K");
+    RegTensor<uint32_t> lane0, lane1;
+    Duplicate(lane0, uint32_t(0));
+    Duplicate(lane1, uint32_t(1));
     #pragma unroll 1
-    for (uint16_t keyRow = 0; keyRow < DIM / 2; ++keyRow) {
-        RegTensor<float> queryValue, keyValue, decayValue, stateLow, stateHigh;
-        Gather(decayValue, decay, coefficientLane);
-        Gather(keyValue, key, coefficientLane);
-        Gather(queryValue, query, coefficientLane);
-        LoadContiguous(stateLow, source + keyRow * DIM, mask);
-        LoadContiguous(stateHigh, source + keyRow * DIM + DIM / 2, mask);
-        Mul(stateLow, stateLow, decayValue, mask);
-        Mul(stateHigh, stateHigh, decayValue, mask);
-        MulAddDst(stateLow, deltaLow, keyValue, mask);
-        MulAddDst(stateHigh, deltaHigh, keyValue, mask);
-        // Use the FP32 update for out, before rounding the next BF16 State.
-        MulAddDst(outputLow, stateLow, queryValue, mask);
-        MulAddDst(outputHigh, stateHigh, queryValue, mask);
-        StoreContiguous(target + keyRow * DIM, stateLow, mask);
-        StoreContiguous(target + keyRow * DIM + DIM / 2, stateHigh, mask);
-        Adds(coefficientLane, coefficientLane, uint32_t(1), mask);
+    for (uint16_t keyRow = 0; keyRow < DIM / 2; keyRow += 2) {
+        RegTensor<float> decay0, decay1, key0, key1, query0, query1;
+        RegTensor<float> state0Low, state0High, state1Low, state1High;
+        Gather(decay0, decay, lane0);
+        Gather(decay1, decay, lane1);
+        LoadContiguous(state0Low, source + keyRow * DIM, mask);
+        LoadContiguous(state0High, source + keyRow * DIM + DIM / 2, mask);
+        LoadContiguous(state1Low, source + (keyRow + 1) * DIM, mask);
+        LoadContiguous(state1High, source + (keyRow + 1) * DIM + DIM / 2, mask);
+        Gather(key0, key, lane0);
+        Gather(key1, key, lane1);
+        Mul(state0Low, state0Low, decay0, mask);
+        Mul(state1Low, state1Low, decay1, mask);
+        Mul(state0High, state0High, decay0, mask);
+        Mul(state1High, state1High, decay1, mask);
+        Gather(query0, query, lane0);
+        Gather(query1, query, lane1);
+        Adds(lane0, lane0, uint32_t(2), mask);
+        Adds(lane1, lane1, uint32_t(2), mask);
+        MulAddDst(state0Low, deltaLow, key0, mask);
+        MulAddDst(state1Low, deltaLow, key1, mask);
+        MulAddDst(state0High, deltaHigh, key0, mask);
+        MulAddDst(state1High, deltaHigh, key1, mask);
+        // Use the FP32 update for out in exact keyRow order before rounding BF16 State.
+        MulAddDst(outputLow, state0Low, query0, mask);
+        MulAddDst(outputHigh, state0High, query0, mask);
+        StoreContiguous(target + keyRow * DIM, state0Low, mask);
+        StoreContiguous(target + keyRow * DIM + DIM / 2, state0High, mask);
+        MulAddDst(outputLow, state1Low, query1, mask);
+        MulAddDst(outputHigh, state1High, query1, mask);
+        StoreContiguous(target + (keyRow + 1) * DIM, state1Low, mask);
+        StoreContiguous(target + (keyRow + 1) * DIM + DIM / 2, state1High, mask);
     }
 }
 
