@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -675,8 +676,16 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     tiling.set_betaMode(betaMode);
     tiling.set_gateMode(gateMode);
     tiling.set_outputMode(outputMode);
-    // 当前只有通用流水线；字段保留在 TilingData 中，不改变既有布局。
-    tiling.set_pipelineVariant(0U);
+    // 实验性 A5 Prepare 向量流水开关（默认关闭；A2/A3/A6 恒为 0）：
+    //   bit 0 (1U): FLA_KDA_PREPARE_V0_FAST=1 启用 StageV0VfFast（寄存器捕获 gRef/gLast + 向量化 beta）
+    uint32_t pipelineVariant = 0U;
+    if (isAscend950) {
+        const char *v0FastEnv = std::getenv("FLA_KDA_PREPARE_V0_FAST");
+        if (v0FastEnv != nullptr && std::strcmp(v0FastEnv, "1") == 0) {
+            pipelineVariant |= 1U;
+        }
+    }
+    tiling.set_pipelineVariant(pipelineVariant);
     tiling.set_useExp2(*useExp2Ptr);
 
     context->SetTilingKey(tilingKey);

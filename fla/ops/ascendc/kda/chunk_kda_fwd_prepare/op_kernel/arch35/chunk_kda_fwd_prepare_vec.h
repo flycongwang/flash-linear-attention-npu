@@ -400,6 +400,294 @@ __simd_vf__ inline void StageV0Vf(
     }
 }
 
+// A5 可选快速 V0（由 FLA_KDA_PREPARE_V0_FAST=1 / pipelineVariant bit 0 启用）：
+// 1. 保持与 main StageV0Vf 逐位等价（含 Identity 跳过 Q/K、outputRecomputeAux、log1p 补偿）。
+// 2. 保持主行循环零分支且不延长 carryLow/carryHigh 活跃期，完整保留 dav-3510 硬件
+//    VLOOPV2_V310（0 额外 VMOV，与基线相同的 VPR 数且 0 spill），并仅在 validRows > 0
+//    分支执行 1 次 LocalMemBar<VEC_STORE, VEC_LOAD> 读取 gRef[0..3] 与 gLast。
+// 3. 将 betaEff 的 sigmoid / two-sigmoid 改为单次 <=64 lane 向量通路（head-major 将
+//    64 次串行 VEXP/VDIV 降为 1 次共 9 条指令；sequence-major 先 gather 再单次向量化）。
+template <typename GateT, typename BetaT, typename CompilePolicy,
+          bool BETA_SEQUENCE_MAJOR>
+__simd_vf__ inline void StageV0VfFast(
+    __ubuf__ bfloat16_t *q, __ubuf__ bfloat16_t *k,
+    __ubuf__ GateT *rawGate,
+    __ubuf__ BetaT *betaRaw, __ubuf__ float *dtBias, __ubuf__ float *aLog,
+    __ubuf__ float *g, __ubuf__ float *gRef, __ubuf__ float *gLast,
+    __ubuf__ float *qRstd, __ubuf__ float *kRstd,
+    __ubuf__ float *betaEff, uint16_t validRows, float epsilon,
+    float lowerBound, bool hasDtBias, bool hasALog)
+{
+    using Domain = ExpDomainTraits<CompilePolicy::useExp2>;
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    uint32_t scalarCount = 1;
+    MaskReg scalarMask = UpdateMask<float>(scalarCount);
+    RegTensor<float> carryLow;
+    RegTensor<float> carryHigh;
+    RegTensor<float> biasLow;
+    RegTensor<float> biasHigh;
+    RegTensor<float> a;
+    Duplicate(carryLow, 0.0F, mask);
+    Duplicate(carryHigh, 0.0F, mask);
+
+    if constexpr (CompilePolicy::gateMode != GateMode::PrecomputedStep) {
+        if (hasDtBias) {
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
+                biasLow, biasHigh, dtBias);
+        } else {
+            Duplicate(biasLow, 0.0F, mask);
+            Duplicate(biasHigh, 0.0F, mask);
+        }
+        if (hasALog) {
+            LoadScalarAsFp32(a, aLog);
+            Exp(a, a, mask);
+        } else {
+            Duplicate(a, 1.0F, mask);
+        }
+    }
+
+    for (uint16_t row = 0; row < validRows; ++row) {
+        if constexpr (CompilePolicy::normMode == QkNormMode::L2) {
+            RegTensor<float> qLow;
+            RegTensor<float> qHigh;
+            RegTensor<float> kLow;
+            RegTensor<float> kHigh;
+            Load128AsFp32(qLow, qHigh, q + row * Shape::kHeadDim);
+            Load128AsFp32(kLow, kHigh, k + row * Shape::kHeadDim);
+            RegTensor<float> qSquareLow;
+            RegTensor<float> qSquareHigh;
+            RegTensor<float> kSquareLow;
+            RegTensor<float> kSquareHigh;
+            RegTensor<float> qSumLow;
+            RegTensor<float> qSumHigh;
+            RegTensor<float> kSumLow;
+            RegTensor<float> kSumHigh;
+            Mul(qSquareLow, qLow, qLow, mask);
+            Mul(qSquareHigh, qHigh, qHigh, mask);
+            Mul(kSquareLow, kLow, kLow, mask);
+            Mul(kSquareHigh, kHigh, kHigh, mask);
+            ReduceSum(qSumLow, qSquareLow, mask);
+            ReduceSum(qSumHigh, qSquareHigh, mask);
+            ReduceSum(kSumLow, kSquareLow, mask);
+            ReduceSum(kSumHigh, kSquareHigh, mask);
+            Add(qSumLow, qSumLow, qSumHigh, scalarMask);
+            Add(kSumLow, kSumLow, kSumHigh, scalarMask);
+            Adds(qSumLow, qSumLow, epsilon, scalarMask);
+            Adds(kSumLow, kSumLow, epsilon, scalarMask);
+            Sqrt(qSumLow, qSumLow, scalarMask);
+            Sqrt(kSumLow, kSumLow, scalarMask);
+            RegTensor<float> one;
+            Duplicate(one, 1.0F, scalarMask);
+            Div(qSumLow, one, qSumLow, scalarMask);
+            Div(kSumLow, one, kSumLow, scalarMask);
+            if constexpr (CompilePolicy::outputRecomputeAux) {
+                DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(
+                    qRstd + row, qSumLow, scalarMask);
+                DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(
+                    kRstd + row, kSumLow, scalarMask);
+            }
+            RegTensor<float> qScale;
+            RegTensor<float> kScale;
+            Duplicate(qScale, qSumLow, mask);
+            Duplicate(kScale, kSumLow, mask);
+            Mul(qLow, qLow, qScale, mask);
+            Mul(qHigh, qHigh, qScale, mask);
+            Mul(kLow, kLow, kScale, mask);
+            Mul(kHigh, kHigh, kScale, mask);
+            Store128FromFp32(q + row * Shape::kHeadDim, qLow, qHigh);
+            Store128FromFp32(k + row * Shape::kHeadDim, kLow, kHigh);
+        } else {
+            if constexpr (CompilePolicy::outputRecomputeAux) {
+                RegTensor<float> one;
+                Duplicate(one, 1.0F, scalarMask);
+                DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(
+                    qRstd + row, one, scalarMask);
+                DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(
+                    kRstd + row, one, scalarMask);
+            }
+        }
+
+        RegTensor<float> gateLow;
+        RegTensor<float> gateHigh;
+        Load128AsFp32(gateLow, gateHigh, rawGate + row * Shape::kHeadDim);
+        if constexpr (CompilePolicy::gateMode != GateMode::PrecomputedStep) {
+            Add(gateLow, gateLow, biasLow, mask);
+            Add(gateHigh, gateHigh, biasHigh, mask);
+            if constexpr (CompilePolicy::safeGate ||
+                          CompilePolicy::gateMode == GateMode::SafeSigmoid) {
+                RegTensor<float> one;
+                Duplicate(one, 1.0F, mask);
+                Mul(gateLow, gateLow, a, mask);
+                Mul(gateHigh, gateHigh, a, mask);
+                Muls(gateLow, gateLow, -1.0F, mask);
+                Muls(gateHigh, gateHigh, -1.0F, mask);
+                Exp(gateLow, gateLow, mask);
+                Exp(gateHigh, gateHigh, mask);
+                Adds(gateLow, gateLow, 1.0F, mask);
+                Adds(gateHigh, gateHigh, 1.0F, mask);
+                Div(gateLow, one, gateLow, mask);
+                Div(gateHigh, one, gateHigh, mask);
+                Muls(gateLow, gateLow, lowerBound, mask);
+                Muls(gateHigh, gateHigh, lowerBound, mask);
+            } else {
+                RegTensor<float> positiveLow;
+                RegTensor<float> positiveHigh;
+                RegTensor<float> softplusLow;
+                RegTensor<float> softplusHigh;
+                RegTensor<float> sumLow;
+                RegTensor<float> sumHigh;
+                RegTensor<float> residualLow;
+                RegTensor<float> residualHigh;
+                Maxs(positiveLow, gateLow, 0.0F, mask);
+                Maxs(positiveHigh, gateHigh, 0.0F, mask);
+                Abs(softplusLow, gateLow, mask);
+                Abs(softplusHigh, gateHigh, mask);
+                Muls(softplusLow, softplusLow, -1.0F, mask);
+                Muls(softplusHigh, softplusHigh, -1.0F, mask);
+                Exp(softplusLow, softplusLow, mask);
+                Exp(softplusHigh, softplusHigh, mask);
+                Adds(sumLow, softplusLow, 1.0F, mask);
+                Adds(sumHigh, softplusHigh, 1.0F, mask);
+                Adds(residualLow, sumLow, -1.0F, mask);
+                Adds(residualHigh, sumHigh, -1.0F, mask);
+                Sub(residualLow, softplusLow, residualLow, mask);
+                Sub(residualHigh, softplusHigh, residualHigh, mask);
+                Adds(softplusLow, sumLow, 0.0F, mask);
+                Adds(softplusHigh, sumHigh, 0.0F, mask);
+                Ln(softplusLow, softplusLow, mask);
+                Ln(softplusHigh, softplusHigh, mask);
+                Div(residualLow, residualLow, sumLow, mask);
+                Div(residualHigh, residualHigh, sumHigh, mask);
+                Add(softplusLow, softplusLow, residualLow, mask);
+                Add(softplusHigh, softplusHigh, residualHigh, mask);
+                Add(gateLow, positiveLow, softplusLow, mask);
+                Add(gateHigh, positiveHigh, softplusHigh, mask);
+                Mul(gateLow, gateLow, a, mask);
+                Mul(gateHigh, gateHigh, a, mask);
+                Muls(gateLow, gateLow, -1.0F, mask);
+                Muls(gateHigh, gateHigh, -1.0F, mask);
+            }
+        }
+        if constexpr (Domain::useExp2) {
+            Muls(gateLow, gateLow, Domain::stepScale, mask);
+            Muls(gateHigh, gateHigh, Domain::stepScale, mask);
+        }
+        Add(carryLow, carryLow, gateLow, mask);
+        Add(carryHigh, carryHigh, gateHigh, mask);
+        StoreAlign<float, StoreDist::DIST_INTLV_B32>(
+            g + row * Shape::kHeadDim, carryLow, carryHigh, mask);
+    }
+
+    if (validRows == 0) {
+        RegTensor<float> zero;
+        Duplicate(zero, 0.0F, mask);
+        StoreAlign(gRef, zero, mask);
+        StoreAlign(gRef + 64, zero, mask);
+        StoreAlign(gRef + Shape::kHeadDim, zero, mask);
+        StoreAlign(gRef + Shape::kHeadDim + 64, zero, mask);
+        StoreAlign(gRef + 2 * Shape::kHeadDim, zero, mask);
+        StoreAlign(gRef + 2 * Shape::kHeadDim + 64, zero, mask);
+        StoreAlign(gRef + 3 * Shape::kHeadDim, zero, mask);
+        StoreAlign(gRef + 3 * Shape::kHeadDim + 64, zero, mask);
+        StoreAlign(gLast, zero, mask);
+        StoreAlign(gLast + 64, zero, mask);
+    } else {
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+        RegTensor<float> refLow;
+        RegTensor<float> refHigh;
+        {
+            const uint16_t end = validRows < 16 ? validRows : 16;
+            const uint16_t refRow = end / 2;
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
+                refLow, refHigh, g + refRow * Shape::kHeadDim);
+            StoreAlign(gRef, refLow, mask);
+            StoreAlign(gRef + 64, refHigh, mask);
+        }
+        if (validRows > 16) {
+            const uint16_t end = validRows < 32 ? validRows : 32;
+            const uint16_t refRow = (16 + end) / 2;
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
+                refLow, refHigh, g + refRow * Shape::kHeadDim);
+            StoreAlign(gRef + Shape::kHeadDim, refLow, mask);
+            StoreAlign(gRef + Shape::kHeadDim + 64, refHigh, mask);
+        }
+        if (validRows > 32) {
+            const uint16_t end = validRows < 48 ? validRows : 48;
+            const uint16_t refRow = (32 + end) / 2;
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
+                refLow, refHigh, g + refRow * Shape::kHeadDim);
+            StoreAlign(gRef + 2 * Shape::kHeadDim, refLow, mask);
+            StoreAlign(gRef + 2 * Shape::kHeadDim + 64, refHigh, mask);
+        }
+        if (validRows > 48) {
+            const uint16_t refRow = (48 + validRows) / 2;
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
+                refLow, refHigh, g + refRow * Shape::kHeadDim);
+            StoreAlign(gRef + 3 * Shape::kHeadDim, refLow, mask);
+            StoreAlign(gRef + 3 * Shape::kHeadDim + 64, refHigh, mask);
+        }
+        {
+            const uint16_t lastRow = validRows - 1;
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
+                refLow, refHigh, g + lastRow * Shape::kHeadDim);
+            StoreAlign(gLast, refLow, mask);
+            StoreAlign(gLast + 64, refHigh, mask);
+        }
+    }
+
+    RegTensor<float> betaOne;
+    if constexpr (CompilePolicy::betaMode != BetaMode::Raw) {
+        Duplicate(betaOne, 1.0F, mask);
+    }
+    if constexpr (BETA_SEQUENCE_MAJOR) {
+        constexpr uint16_t kBetaRowElements = 32 / sizeof(BetaT);
+        for (uint16_t row = 0; row < validRows; ++row) {
+            RegTensor<float> betaScalar;
+            LoadScalarAsFp32(betaScalar, betaRaw + row * kBetaRowElements);
+            StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(
+                betaEff + row, betaScalar, mask);
+        }
+        if constexpr (CompilePolicy::betaMode != BetaMode::Raw) {
+            if (validRows > 0) {
+                LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+                uint32_t betaCount = validRows;
+                MaskReg betaMask = UpdateMask<float>(betaCount);
+                RegTensor<float> betaVec;
+                LoadAlign(betaVec, betaEff);
+                Muls(betaVec, betaVec, -1.0F, betaMask);
+                Exp(betaVec, betaVec, betaMask);
+                Adds(betaVec, betaVec, 1.0F, betaMask);
+                Div(betaVec, betaOne, betaVec, betaMask);
+                if constexpr (CompilePolicy::betaMode == BetaMode::TwoSigmoid) {
+                    Muls(betaVec, betaVec, 2.0F, betaMask);
+                }
+                StoreAlign(betaEff, betaVec, betaMask);
+            }
+        }
+    } else if (validRows > 0) {
+        uint32_t betaCount = validRows;
+        MaskReg betaMask = UpdateMask<float>(betaCount);
+        RegTensor<float> betaVec;
+        if constexpr (std::is_same<BetaT, float>::value) {
+            LoadAlign(betaVec, betaRaw);
+        } else {
+            RegTensor<BetaT> betaPacked;
+            LoadAlign<BetaT, LoadDist::DIST_UNPACK_B16>(betaPacked, betaRaw);
+            Cast<float, BetaT, ctHalf2Fp32Zero>(betaVec, betaPacked, betaMask);
+        }
+        if constexpr (CompilePolicy::betaMode != BetaMode::Raw) {
+            Muls(betaVec, betaVec, -1.0F, betaMask);
+            Exp(betaVec, betaVec, betaMask);
+            Adds(betaVec, betaVec, 1.0F, betaMask);
+            Div(betaVec, betaOne, betaVec, betaMask);
+            if constexpr (CompilePolicy::betaMode == BetaMode::TwoSigmoid) {
+                Muls(betaVec, betaVec, 2.0F, betaMask);
+            }
+        }
+        StoreAlign(betaEff, betaVec, betaMask);
+    }
+}
+
 template <uint16_t BAND, typename CompilePolicy>
 __simd_callee__ inline void ComputeStageV1KMinusBand(
     __ubuf__ bfloat16_t *kHat, __ubuf__ float *g,
@@ -1127,7 +1415,45 @@ private:
         AscendC::Mutex::Unlock<PIPE_MTE2>(mutex);
 
         AscendC::Mutex::Lock<PIPE_V>(mutex);
-        if (args_.tiling.inputSequenceMajor) {
+        if ((args_.tiling.pipelineVariant & 1U) != 0U) {
+            if (args_.tiling.inputSequenceMajor) {
+                AscendC::VF_CALL<Detail::StageV0VfFast<
+                    GateT, BetaT, CompilePolicy, true>>(
+                    reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ GateT *>(gate.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ BetaT *>(beta.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(dtBias.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(aLog.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(gRef.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(gLast.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(qRstd.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(kRstd.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(betaEff.GetPhyAddr()),
+                    static_cast<uint16_t>(chunk.validRows), args_.tiling.epsilon,
+                    args_.tiling.lowerBound, args_.tiling.hasDtBias,
+                    args_.aLog != nullptr);
+            } else {
+                AscendC::VF_CALL<Detail::StageV0VfFast<
+                    GateT, BetaT, CompilePolicy, false>>(
+                    reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ bfloat16_t *>(k.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ GateT *>(gate.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ BetaT *>(beta.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(dtBias.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(aLog.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(gRef.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(gLast.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(qRstd.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(kRstd.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ float *>(betaEff.GetPhyAddr()),
+                    static_cast<uint16_t>(chunk.validRows), args_.tiling.epsilon,
+                    args_.tiling.lowerBound, args_.tiling.hasDtBias,
+                    args_.aLog != nullptr);
+            }
+        } else if (args_.tiling.inputSequenceMajor) {
             AscendC::VF_CALL<Detail::StageV0Vf<
                 GateT, BetaT, CompilePolicy, true>>(
                 reinterpret_cast<__ubuf__ bfloat16_t *>(q.GetPhyAddr()),
