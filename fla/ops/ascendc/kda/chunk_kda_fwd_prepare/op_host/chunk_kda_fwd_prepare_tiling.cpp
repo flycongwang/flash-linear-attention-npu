@@ -677,12 +677,17 @@ ge::graphStatus Tiling4ChunkKdaFwdPrepare(gert::TilingContext *context)
     tiling.set_gateMode(gateMode);
     tiling.set_outputMode(outputMode);
     // 实验性 A5 Prepare 向量流水开关（默认关闭；A2/A3/A6 恒为 0）：
-    //   bit 0 (1U): FLA_KDA_PREPARE_V0_FAST=1 启用 StageV0VfFast（寄存器捕获 gRef/gLast + 向量化 beta）
+    //   bit 0 (1U): FLA_KDA_PREPARE_V0_FAST=1 启用 StageV0VfFast（VLOOP 保持 + 向量化 beta）
+    //   bit 1 (2U): FLA_KDA_PREPARE_V1_ROW_REUSE=1 启用 StageV1VfRowReuse（行级复用 g/kHat）
     uint32_t pipelineVariant = 0U;
     if (isAscend950) {
         const char *v0FastEnv = std::getenv("FLA_KDA_PREPARE_V0_FAST");
         if (v0FastEnv != nullptr && std::strcmp(v0FastEnv, "1") == 0) {
             pipelineVariant |= 1U;
+        }
+        const char *v1RowReuseEnv = std::getenv("FLA_KDA_PREPARE_V1_ROW_REUSE");
+        if (v1RowReuseEnv != nullptr && std::strcmp(v1RowReuseEnv, "1") == 0) {
+            pipelineVariant |= 2U;
         }
     }
     tiling.set_pipelineVariant(pipelineVariant);

@@ -829,6 +829,170 @@ __simd_vf__ inline void StageV1Vf(
         qHat, kHat, g, gRef, qPlus, kPlus, validRows, mask);
 }
 
+// A5 可选行复用 V1（由 FLA_KDA_PREPARE_V1_ROW_REUSE=1 / pipelineVariant bit 1 启用）：
+// 每行只读一次 g[row] 与 kHat[row] 并转换一次 BF16->FP32（原实现最多重复读 5 次），
+// 在原地覆写 qPlus[row]/kPlus[row] 之前发完所有以该行为前缀的 Kminus band。
+// 对整块（validRows == 64）提供编译期无分支快路径，保留 dav-3510 硬件 VLOOPV2_V310。
+template <uint16_t BAND, typename CompilePolicy>
+__simd_callee__ inline void EmitStageV1KMinusForRowUncond(
+    RegTensor<float> &kLow, RegTensor<float> &kHigh,
+    RegTensor<float> &gateLow, RegTensor<float> &gateHigh,
+    RegTensor<float> &refLow, RegTensor<float> &refHigh,
+    __ubuf__ bfloat16_t *kMinus, uint16_t row, MaskReg &mask)
+{
+    using Domain = ExpDomainTraits<CompilePolicy::useExp2>;
+    constexpr uint32_t kPrefixBase =
+        Shape::kSubChunkRows * Shape::kHeadDim * BAND * (BAND + 1) / 2;
+    RegTensor<float> diffLow;
+    RegTensor<float> diffHigh;
+    RegTensor<float> outLow;
+    RegTensor<float> outHigh;
+    Sub(diffLow, refLow, gateLow, mask);
+    Sub(diffHigh, refHigh, gateHigh, mask);
+    constexpr float lower =
+        Domain::StoredBound(ExpDomain::kV1Bf16LowerBase2);
+    constexpr float upper =
+        Domain::StoredBound(ExpDomain::kV1Bf16UpperBase2);
+    ExpPair<CompilePolicy::useExp2>(diffLow, diffHigh, lower, upper);
+    Mul(outLow, kLow, diffLow, mask);
+    Mul(outHigh, kHigh, diffHigh, mask);
+    Store128FromFp32(
+        kMinus + kPrefixBase + row * Shape::kHeadDim, outLow, outHigh);
+}
+
+template <uint16_t SUB, typename CompilePolicy>
+__simd_callee__ inline void ComputeStageV1SubChunkFull(
+    __ubuf__ bfloat16_t *qHat, __ubuf__ bfloat16_t *kHat,
+    __ubuf__ float *g, __ubuf__ float *gRef,
+    __ubuf__ bfloat16_t *qPlus, __ubuf__ bfloat16_t *kPlus,
+    __ubuf__ bfloat16_t *kMinus, MaskReg &mask)
+{
+    using Domain = ExpDomainTraits<CompilePolicy::useExp2>;
+    constexpr uint16_t kSubBegin = SUB * Shape::kSubChunkRows;
+
+    RegTensor<float> ref0Low;
+    RegTensor<float> ref0High;
+    RegTensor<float> ref1Low;
+    RegTensor<float> ref1High;
+    RegTensor<float> ref2Low;
+    RegTensor<float> ref2High;
+    RegTensor<float> ref3Low;
+    RegTensor<float> ref3High;
+    if constexpr (SUB <= 0) {
+        LoadAlign(ref0Low, gRef + 0 * Shape::kHeadDim);
+        LoadAlign(ref0High, gRef + 0 * Shape::kHeadDim + 64);
+    }
+    if constexpr (SUB <= 1) {
+        LoadAlign(ref1Low, gRef + 1 * Shape::kHeadDim);
+        LoadAlign(ref1High, gRef + 1 * Shape::kHeadDim + 64);
+    }
+    if constexpr (SUB <= 2) {
+        LoadAlign(ref2Low, gRef + 2 * Shape::kHeadDim);
+        LoadAlign(ref2High, gRef + 2 * Shape::kHeadDim + 64);
+    }
+    LoadAlign(ref3Low, gRef + 3 * Shape::kHeadDim);
+    LoadAlign(ref3High, gRef + 3 * Shape::kHeadDim + 64);
+
+    for (uint16_t localRow = 0; localRow < Shape::kSubChunkRows; ++localRow) {
+        const uint16_t row = kSubBegin + localRow;
+        RegTensor<float> gateLow;
+        RegTensor<float> gateHigh;
+        RegTensor<float> kLow;
+        RegTensor<float> kHigh;
+        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
+            gateLow, gateHigh, g + row * Shape::kHeadDim);
+        Load128AsFp32(kLow, kHigh, kHat + row * Shape::kHeadDim);
+
+        if constexpr (SUB <= 0) {
+            EmitStageV1KMinusForRowUncond<0, CompilePolicy>(
+                kLow, kHigh, gateLow, gateHigh, ref0Low, ref0High,
+                kMinus, row, mask);
+        }
+        if constexpr (SUB <= 1) {
+            EmitStageV1KMinusForRowUncond<1, CompilePolicy>(
+                kLow, kHigh, gateLow, gateHigh, ref1Low, ref1High,
+                kMinus, row, mask);
+        }
+        if constexpr (SUB <= 2) {
+            EmitStageV1KMinusForRowUncond<2, CompilePolicy>(
+                kLow, kHigh, gateLow, gateHigh, ref2Low, ref2High,
+                kMinus, row, mask);
+        }
+        EmitStageV1KMinusForRowUncond<3, CompilePolicy>(
+            kLow, kHigh, gateLow, gateHigh, ref3Low, ref3High,
+            kMinus, row, mask);
+
+        RegTensor<float> expLow;
+        RegTensor<float> expHigh;
+        if constexpr (SUB == 0) {
+            Sub(expLow, gateLow, ref0Low, mask);
+            Sub(expHigh, gateHigh, ref0High, mask);
+        } else if constexpr (SUB == 1) {
+            Sub(expLow, gateLow, ref1Low, mask);
+            Sub(expHigh, gateHigh, ref1High, mask);
+        } else if constexpr (SUB == 2) {
+            Sub(expLow, gateLow, ref2Low, mask);
+            Sub(expHigh, gateHigh, ref2High, mask);
+        } else {
+            Sub(expLow, gateLow, ref3Low, mask);
+            Sub(expHigh, gateHigh, ref3High, mask);
+        }
+        constexpr float lower =
+            Domain::StoredBound(ExpDomain::kV1Bf16LowerBase2);
+        constexpr float upper =
+            Domain::StoredBound(ExpDomain::kV1Bf16UpperBase2);
+        ExpPair<CompilePolicy::useExp2>(expLow, expHigh, lower, upper);
+
+        RegTensor<float> qLow;
+        RegTensor<float> qHigh;
+        Load128AsFp32(qLow, qHigh, qHat + row * Shape::kHeadDim);
+        Mul(qLow, qLow, expLow, mask);
+        Mul(qHigh, qHigh, expHigh, mask);
+        Mul(kLow, kLow, expLow, mask);
+        Mul(kHigh, kHigh, expHigh, mask);
+        Store128FromFp32(qPlus + row * Shape::kHeadDim, qLow, qHigh);
+        Store128FromFp32(kPlus + row * Shape::kHeadDim, kLow, kHigh);
+    }
+}
+
+template <typename CompilePolicy>
+__simd_vf__ inline void StageV1VfRowReuse(
+    __ubuf__ bfloat16_t *qHat, __ubuf__ bfloat16_t *kHat,
+    __ubuf__ float *g, __ubuf__ float *gRef,
+    __ubuf__ bfloat16_t *qPlus, __ubuf__ bfloat16_t *kPlus,
+    __ubuf__ bfloat16_t *kMinus, uint16_t validRows)
+{
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    if (validRows == Shape::kChunkRows) {
+        ComputeStageV1SubChunkFull<0, CompilePolicy>(
+            qHat, kHat, g, gRef, qPlus, kPlus, kMinus, mask);
+        ComputeStageV1SubChunkFull<1, CompilePolicy>(
+            qHat, kHat, g, gRef, qPlus, kPlus, kMinus, mask);
+        ComputeStageV1SubChunkFull<2, CompilePolicy>(
+            qHat, kHat, g, gRef, qPlus, kPlus, kMinus, mask);
+        ComputeStageV1SubChunkFull<3, CompilePolicy>(
+            qHat, kHat, g, gRef, qPlus, kPlus, kMinus, mask);
+    } else {
+        // 尾块（validRows < 64）回退到按 band 展开的既有通路，保证零代码膨胀且逐位等价。
+        ComputeStageV1KMinusBand<0, CompilePolicy>(
+            kHat, g, gRef, kMinus, validRows, mask);
+        ComputeStageV1KMinusBand<1, CompilePolicy>(
+            kHat, g, gRef, kMinus, validRows, mask);
+        ComputeStageV1KMinusBand<2, CompilePolicy>(
+            kHat, g, gRef, kMinus, validRows, mask);
+        ComputeStageV1KMinusBand<3, CompilePolicy>(
+            kHat, g, gRef, kMinus, validRows, mask);
+        ComputeStageV1PlusBand<0, CompilePolicy>(
+            qHat, kHat, g, gRef, qPlus, kPlus, validRows, mask);
+        ComputeStageV1PlusBand<1, CompilePolicy>(
+            qHat, kHat, g, gRef, qPlus, kPlus, validRows, mask);
+        ComputeStageV1PlusBand<2, CompilePolicy>(
+            qHat, kHat, g, gRef, qPlus, kPlus, validRows, mask);
+        ComputeStageV1PlusBand<3, CompilePolicy>(
+            qHat, kHat, g, gRef, qPlus, kPlus, validRows, mask);
+    }
+}
+
 template <uint16_t BAND>
 __simd_callee__ inline void UnpackStageV3Band(
     __ubuf__ float *rawScore, __ubuf__ float *betaEff,
@@ -1568,15 +1732,27 @@ private:
 
         AscendC::Mutex::Lock<PIPE_V>(mutex);
         // asc_vf_call 返回时 VF 已完成；Mutex 继续表达静态 UB 的 V 到 MTE3 生命周期。
-        asc_vf_call<Detail::StageV1Vf<CompilePolicy>>(
-            reinterpret_cast<__ubuf__ bfloat16_t *>(qPlus.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ bfloat16_t *>(kPlus.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(gRef.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ bfloat16_t *>(qPlus.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ bfloat16_t *>(kPlus.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ bfloat16_t *>(kMinus.GetPhyAddr()),
-            static_cast<uint16_t>(chunk.validRows));
+        if ((args_.tiling.pipelineVariant & 2U) != 0U) {
+            asc_vf_call<Detail::StageV1VfRowReuse<CompilePolicy>>(
+                reinterpret_cast<__ubuf__ bfloat16_t *>(qPlus.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(kPlus.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(gRef.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(qPlus.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(kPlus.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(kMinus.GetPhyAddr()),
+                static_cast<uint16_t>(chunk.validRows));
+        } else {
+            asc_vf_call<Detail::StageV1Vf<CompilePolicy>>(
+                reinterpret_cast<__ubuf__ bfloat16_t *>(qPlus.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(kPlus.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(gRef.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(qPlus.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(kPlus.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ bfloat16_t *>(kMinus.GetPhyAddr()),
+                static_cast<uint16_t>(chunk.validRows));
+        }
         AscendC::Mutex::Unlock<PIPE_V>(mutex);
 
         AscendC::GlobalTensor<bfloat16_t> payload;
