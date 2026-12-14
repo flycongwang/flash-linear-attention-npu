@@ -10,6 +10,7 @@
 #include "chunk_kda_fwd_v2.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -41,6 +42,16 @@ constexpr int64_t KDA_STAGE_GATE_PREPARE = 0;
 constexpr int64_t KDA_STAGE_COUNT = 4;
 
 constexpr int64_t MAX_KDA_VARLEN_SEQUENCES = 1024;
+
+bool V1EnvBoolDefaultTrue(const char *name)
+{
+    const char *env = std::getenv(name);
+    if (env == nullptr || env[0] == '\0') {
+        return true;
+    }
+    return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+           std::strcmp(env, "False") != 0 && std::strcmp(env, "FALSE") != 0;
+}
 
 enum class KdaFwdLayout {
     BSND,
@@ -818,8 +829,17 @@ aclnnStatus aclnnChunkKdaFwdGetWorkspaceSize(
         ? AllocTensor(executorPtr, splitStages ? vShape4 : placeholderShape,
                       params.q->GetDataType())
         : uExport;
+    // On A5 4-stage split (safeGate, BT=64, K=V=128), Stage 0 writes qgScaled
+    // directly inside StorePreparedQG without reading back qg, and Stages 1-3
+    // consume only qgScaledCompute. Pruning qgCompute when params.qgOut is null
+    // eliminates both the full qg allocation/GM write and its synchronous MTE3_V
+    // stall in StorePreparedQG.
+    const bool pruneUnusedQg =
+        splitStages && qgExport == nullptr && params.safeGate &&
+        params.chunkSize == 64 && info.kDim == 128 && info.vDim == 128 &&
+        V1EnvBoolDefaultTrue("FLA_KDA_V1_PRUNE_QG");
     const aclTensor *qgCompute = qgExport == nullptr
-        ? AllocTensor(executorPtr, splitStages ? kShape4 : placeholderShape,
+        ? AllocTensor(executorPtr, (splitStages && !pruneUnusedQg) ? kShape4 : placeholderShape,
                       params.q->GetDataType())
         : qgExport;
     const aclTensor *kgCompute = kgExport == nullptr
