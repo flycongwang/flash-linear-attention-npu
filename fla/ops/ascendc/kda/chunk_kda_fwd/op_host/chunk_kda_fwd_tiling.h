@@ -69,6 +69,8 @@ TILING_DATA_FIELD_DEF(int64_t, numSeqWorkspaceOffset);
 TILING_DATA_FIELD_DEF(int64_t, numChunksWorkspaceOffset);
 // Experimental opt-in L0C ping-pong for A5 dense FwdH (default 0 = baseline).
 TILING_DATA_FIELD_DEF(bool, l0cPingpong);
+// Experimental opt-in V-dimension split for low-concurrency A5 varlen BF16 FwdH (default 0 = baseline).
+TILING_DATA_FIELD_DEF(bool, splitFwdHValue);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(ChunkKdaFwd, ChunkKdaFwdTilingData)

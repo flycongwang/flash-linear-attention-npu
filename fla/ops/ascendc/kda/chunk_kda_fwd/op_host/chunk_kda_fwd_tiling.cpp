@@ -37,6 +37,7 @@ constexpr size_t ATTR_LOWER_BOUND_IDX = 4;
 constexpr size_t ATTR_USE_GATE_IDX = 5;
 constexpr size_t ATTR_STAGE_IDX = 7;
 constexpr int64_t KDA_STAGE_FULL = -1;
+constexpr int64_t KDA_STAGE_FWD_H = 2;
 constexpr int64_t KDA_STAGE_FINALIZE = 3;
 
 constexpr uint64_t KDA_ALIGN = 512;
@@ -390,6 +391,14 @@ ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *context)
     const bool enableL0cPingpong = isAscend950 && arch35Options.useDenseFwdH &&
         l0cPpEnv != nullptr && std::strcmp(l0cPpEnv, "1") == 0;
     tiling.set_l0cPingpong(enableL0cPingpong);
+    // Experimental opt-in V-dimension split for A5 dedicated varlen BF16 FwdH
+    // when every 64-column slice fits on a dedicated AIC workgroup (default OFF).
+    const char *splitValueEnv = std::getenv("FLA_KDA_FWDH_V_SPLIT");
+    const bool splitFwdHValue = isAscend950 && stage == KDA_STAGE_FWD_H && isVarLen &&
+        useChunk64K128V128Template && qDesc->GetDataType() == ge::DT_BF16 &&
+        shape.vHeads <= static_cast<int64_t>(blockDim / 2) / seqNum &&
+        splitValueEnv != nullptr && std::strcmp(splitValueEnv, "1") == 0;
+    tiling.set_splitFwdHValue(splitFwdHValue);
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                         context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());

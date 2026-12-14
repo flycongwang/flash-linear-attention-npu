@@ -237,6 +237,7 @@ public:
         AscendC::PipeBarrier<PIPE_V>();
     }
 
+    template <bool ValueSplit = false>
     CATLASS_DEVICE
     void operator()(
         AscendC::GlobalTensor<VElementOutput> vnewOutput,
@@ -317,14 +318,18 @@ public:
             vNewDecayUbTensor = isPing ? wideIoUbTensor_ping : wideIoUbTensor_pong;
         }
 
-        if (rowBegin < rowEnd && nvActual <= 128 && nvActual == inputStride) {
+        if (rowBegin < rowEnd && nvActual <= 128 && (ValueSplit || nvActual == inputStride)) {
             uint32_t mActualThisSubBlock = rowEnd - rowBegin;
             AscendC::GlobalTensor<VElementOutput> vnewOutputThisSubBlock = vnewOutput[rowBegin * inputStride];
             AscendC::GlobalTensor<UElementInput> uInputThisSubBlock = uInput[rowBegin * inputStride];
             AscendC::GlobalTensor<float> wsInputThisSubBlock = wsInput[rowBegin * nvActual];
 
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag);
-            AscendC::DataCopy(uUbTensor, uInputThisSubBlock, mActualThisSubBlock * nvActual);
+            if constexpr (ValueSplit) {
+                CopyGmToUb(uUbTensor, uInputThisSubBlock, mActualThisSubBlock, nvActual, inputStride);
+            } else {
+                AscendC::DataCopy(uUbTensor, uInputThisSubBlock, mActualThisSubBlock * nvActual);
+            }
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag);
             if constexpr (scalarGated) {
@@ -398,7 +403,11 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1 + pingpongFlag);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0 + pingpongFlag);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1 + pingpongFlag);
-            AscendC::DataCopy(vnewOutputThisSubBlock, vNewOutputUbTensor, mActualThisSubBlock * nvActual);
+            if constexpr (ValueSplit) {
+                CopyUbToGm(vnewOutputThisSubBlock, vNewOutputUbTensor, mActualThisSubBlock, nvActual, inputStride);
+            } else {
+                AscendC::DataCopy(vnewOutputThisSubBlock, vNewOutputUbTensor, mActualThisSubBlock * nvActual);
+            }
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1 + pingpongFlag);
 
             if constexpr (kGated) {

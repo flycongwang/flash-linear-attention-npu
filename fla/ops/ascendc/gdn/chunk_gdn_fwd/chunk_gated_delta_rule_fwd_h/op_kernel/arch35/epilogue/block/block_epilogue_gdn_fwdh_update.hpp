@@ -100,15 +100,19 @@ public:
     CATLASS_DEVICE
     ~BlockEpilogue() {}
 
-    template <typename Element>
+    template <bool AllowStride = true, typename Element>
     CATLASS_DEVICE
-    void CopyGmToUb(
+    static void CopyGmToUb(
         AscendC::LocalTensor<Element> dst,
         AscendC::GlobalTensor<Element> src,
         uint32_t rows,
         uint32_t cols,
         uint32_t srcStride)
     {
+        if constexpr (!AllowStride) {
+            AscendC::DataCopy(dst, src, rows * cols);
+            return;
+        }
         if (cols == srcStride) {
             AscendC::DataCopy(dst, src, rows * cols);
             return;
@@ -123,15 +127,19 @@ public:
         AscendC::DataCopyPad(dst, src, copyParams, padParams);
     }
 
-    template <typename Element>
+    template <bool AllowStride = true, typename Element>
     CATLASS_DEVICE
-    void CopyUbToGm(
+    static void CopyUbToGm(
         AscendC::GlobalTensor<Element> dst,
         AscendC::LocalTensor<Element> src,
         uint32_t rows,
         uint32_t cols,
         uint32_t dstStride)
     {
+        if constexpr (!AllowStride) {
+            AscendC::DataCopy(dst, src, rows * cols);
+            return;
+        }
         if (cols == dstStride) {
             AscendC::DataCopy(dst, src, rows * cols);
             return;

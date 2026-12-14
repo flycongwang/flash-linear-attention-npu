@@ -87,6 +87,7 @@ struct GDNFwdHRunningQ {
     GDNFwdHStream streams[PING_PONG_STAGES];
 };
 
+template <uint32_t ValueSlices = 1>
 struct BlockSchedulerGdnFwdH {
     uint32_t batch;
     uint32_t seqlen;
@@ -208,8 +209,8 @@ struct BlockSchedulerGdnFwdH {
 
         cubeCoreIdx = coreIdx;
         cubeCoreNum = coreNum;
-        vBlockSize = vHeadDim;
-        taskNum = batch * vNumHead;
+        vBlockSize = vHeadDim / ValueSlices;
+        taskNum = batch * vNumHead * ValueSlices;
         headGroups = vNumHead / kNumHead;
         uint32_t maxTaskCntPerLoop = taskNum > cubeCoreNum ? PING_PONG_STAGES : 1;
         taskStride = cubeCoreNum * maxTaskCntPerLoop;
@@ -269,9 +270,21 @@ struct BlockSchedulerGdnFwdH {
     }
 
     CATLASS_DEVICE
+    static uint32_t HeadTaskIndex(uint32_t task) {
+        return task / ValueSlices;
+    }
+
+    CATLASS_DEVICE
+    uint32_t ValueColumnOffset(uint32_t task) const {
+        return (task % ValueSlices) * vBlockSize;
+    }
+
+    CATLASS_DEVICE
     void InitNewStream(GDNFwdHStream& newStream) {
-        newStream.batchIdx = taskIdx / vNumHead;
-        newStream.vHeadIdx = taskIdx % vNumHead;
+        const uint32_t headTask = HeadTaskIndex(taskIdx);
+        newStream.batchIdx = headTask / vNumHead;
+        newStream.vHeadIdx = headTask % vNumHead;
+        newStream.offset.vBlockOffset = ValueColumnOffset(taskIdx);
         newStream.kHeadIdx = newStream.vHeadIdx / headGroups;
         newStream.shapeBatchIdx = isVariedLen ? 0 : newStream.batchIdx;
         newStream.tokenBatchIdx = isVariedLen ? newStream.batchIdx : 0;
@@ -318,7 +331,7 @@ struct BlockSchedulerGdnFwdH {
 
         offset.isInitialState = stream.chunkIdx == 0;
         offset.isFinalState = stream.chunkIdx == (stream.batchChunks - 1);
-        uint32_t vBlockOffset = 0;
+        const uint32_t vBlockOffset = offset.vBlockOffset;
         uint32_t vBlockDim = vBlockSize;
         offset.initialStateOffset = (stream.batchIdx * vNumHead + stream.vHeadIdx) * kHeadDim * vHeadDim + vBlockOffset;
         offset.finalStateOffset = (stream.batchIdx * vNumHead + stream.vHeadIdx) * kHeadDim * vHeadDim + vBlockOffset;
@@ -335,7 +348,6 @@ struct BlockSchedulerGdnFwdH {
         offset.hWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + streamId) * kHeadDim * vBlockSize;
         offset.vWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + streamId) * chunkSize * vBlockSize;
         offset.kDecayWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + streamId) * chunkSize * kHeadDim;
-        offset.vBlockOffset = vBlockOffset;
         offset.vBlockDim = vBlockDim;
         offset.blockTokens = offset.isFinalState ? (stream.batchTokens - stream.chunkIdx * chunkSize) : chunkSize;
         offset.streamId = streamId;
@@ -393,31 +405,34 @@ struct BlockSchedulerGdnFwdH {
     }
 };
 
-struct BlockSchedulerGdnFwdHCube : public BlockSchedulerGdnFwdH {
+template <uint32_t ValueSlices = 1>
+struct BlockSchedulerGdnFwdHCube : public BlockSchedulerGdnFwdH<ValueSlices> {
     CATLASS_DEVICE
     BlockSchedulerGdnFwdHCube() {}
 
     CATLASS_DEVICE
     void Init(GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR tiling, GM_ADDR user) {
-        BlockSchedulerGdnFwdH::Init(cu_seqlens, chunk_indices, tiling, user, AscendC::GetBlockIdx(), AscendC::GetBlockNum());
+        BlockSchedulerGdnFwdH<ValueSlices>::Init(
+            cu_seqlens, chunk_indices, tiling, user, AscendC::GetBlockIdx(), AscendC::GetBlockNum());
     }
 
     template <typename TilingData>
     CATLASS_DEVICE
     void InitFromData(GM_ADDR cu_seqlens, GM_ADDR chunk_indices, const TilingData& tilingData, GM_ADDR user) {
-        BlockSchedulerGdnFwdH::InitFromData(
+        BlockSchedulerGdnFwdH<ValueSlices>::InitFromData(
             cu_seqlens, chunk_indices, tilingData, user, AscendC::GetBlockIdx(), AscendC::GetBlockNum());
     }
 
 };
 
-struct BlockSchedulerGdnFwdHVec : public BlockSchedulerGdnFwdH {
+template <uint32_t ValueSlices = 1>
+struct BlockSchedulerGdnFwdHVec : public BlockSchedulerGdnFwdH<ValueSlices> {
     CATLASS_DEVICE
     BlockSchedulerGdnFwdHVec() {}
 
     CATLASS_DEVICE
     void Init(GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR tiling, GM_ADDR user) {
-        BlockSchedulerGdnFwdH::Init(
+        BlockSchedulerGdnFwdH<ValueSlices>::Init(
             cu_seqlens, chunk_indices, tiling, user,
             AscendC::GetBlockIdx() / AscendC::GetSubBlockNum(),
             AscendC::GetBlockNum());
@@ -426,7 +441,7 @@ struct BlockSchedulerGdnFwdHVec : public BlockSchedulerGdnFwdH {
     template <typename TilingData>
     CATLASS_DEVICE
     void InitFromData(GM_ADDR cu_seqlens, GM_ADDR chunk_indices, const TilingData& tilingData, GM_ADDR user) {
-        BlockSchedulerGdnFwdH::InitFromData(
+        BlockSchedulerGdnFwdH<ValueSlices>::InitFromData(
             cu_seqlens, chunk_indices, tilingData, user,
             AscendC::GetBlockIdx() / AscendC::GetSubBlockNum(),
             AscendC::GetBlockNum());

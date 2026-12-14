@@ -1,3 +1,5 @@
+#include <type_traits>
+
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
 
@@ -53,6 +55,17 @@ __aicore__ inline void DispatchStage(
             addresses.u, addresses.kg, addresses.vNew, userWorkspace,
             tiling, pipe);
     } else if (tiling.stage == KDA_STAGE_FWD_H) {
+#if KDA_COMPILE_ARCH35_FAST_PATH
+        if constexpr (COMPILE_BT == 64 && COMPILE_K == 128 && COMPILE_V == 128 &&
+                      std::is_same_v<T, bfloat16_t>) {
+            if (tiling.splitFwdHValue) {
+                RunFwdH<T, Catlass::Gemm::Kernel::GDNFwdHValueSplitTileShapes>(
+                    initialState, cuSeqlens, chunkIndices, addresses,
+                    userWorkspace, tiling);
+                return;
+            }
+        }
+#endif
         if (tiling.vHeadDim > 128) {
             RunFwdH<T, Catlass::Gemm::Kernel::GDNFwdHTileShapes256>(
                 initialState, cuSeqlens, chunkIndices, addresses,
