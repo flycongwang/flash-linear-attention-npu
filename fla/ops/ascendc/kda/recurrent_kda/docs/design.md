@@ -1,5 +1,7 @@
 # RecurrentKda 设计方案
 
+方案设计规则版本：V2（本轮涉及的 A5 路径）。接口约束见 [api.md](api.md)。
+
 ## 1. 背景
 
 KDA recurrent 用于小步长 decode/MTP 场景，按 token 顺序更新 KDA 状态并生成输出。上游常用 API 支持
@@ -174,6 +176,33 @@ Q/K/V 公开输入为 BF16，gate/beta 保持 FP32/BF16/FP16 输入 dtype，并�
 目标场景是 decode/MTP recurrent 小步长，主要瓶颈是状态矩阵读写和每 token 的 `S @ k`、`outer(delta,k)`、`S @ q`。
 当前实现已使用输入/输出双缓冲，并在 arch35 的 `K=128` 路径采用融合归约和 repeat DataCopy；后续优化仍应以
 状态搬运、向量流水和同步开销为重点。
+
+### A5 批量归一化
+
+每个 AIV 独立处理一个序列的一个 value head，工作总数为 seqNum × HV。
+以单序列 HV=96、56 个可用 AIV 为例，第一轮 56 个任务，第二轮 40 个，
+按核数步进，不跨核合并归约。Q/K 的 FP32 平方按连续 64 列分成两半，
+先对应相加再做向量归约。复用状态工作区时，必须在首个状态片出队之前读完平方。
+批量候选只合并多行归约的调度和 V→S 等待，保持逐行开方、条件倒数和 Q 缩放顺序。
+空序列跳过，归一化关闭时不读范数。候选默认关闭，评审和实测见开发期验证记录。
+
+- `FLA_RKDA_BATCH_NORM=1` 仅选择 A5 K=128 的内核归一化实验。其他值和未设置保持原路径。
+  由测试进程启动前设置，进程结束后失效。私有 tiling 的 `useQkL2norm` 编码为 0 关闭、1 逐行、2 批量，
+  沿用原字段宽度及全部偏移。A2/A3 不发出 2。不能将该实验的 host 与旧 kernel 混用。
+- GVA 映射与状态所有权不变。
+  在 Q/K cast 完成后、首片状态出队前，令 S=vStep、L=有效段长。S≥8，1≤L≤8。
+  以 tmpBuff 首字节为 0，FP32 Q/K 范数分别占 [0,4L)、[4S,4S+4L)，对应 delta 和 attn。
+  stateInUb 切片内 [0,512L) 依次存 Q/K 平方，容量 512S 字节。预取只写独立 stateInQueue。
+  无新增 UB、GM、workspace、事件或计算阶段。
+- 两次 Mul → ReduceSum128 → Sqrt 之间以 PIPE_V 串行复用平方区，然后一次 V_S 保护全部
+  GetValue，沿用 norm>0 分支与标量倒数，最后单独乘 scale。FP32 平方溢出、下溢和零行
+  行为与基线保持一致。保留 A5 原有无 epsilon 语义，CPU 标杆另加 1e-6，极小量必须单独核对。
+
+选择批量归约而保留标量倒数，避免 FMA 或把 scale 合并进倒数导致舍入顺序变化。
+对于 L=8，每任务 Mul、ReduceSumDispatch、Sqrt 各由 16 次调用降至 2 次，
+范数同步从 16 次降至 1 次。平方运算量、GM 流量和状态递推次数不变。
+短段可能受额外调度开销影响，测试应单列 L=1。由 aclnn tiling 在 DoOpTiling 选择，
+直接启动沿用 0/1。开关和原有归约开关相互独立。
 
 ## 11. 测试设计
 
