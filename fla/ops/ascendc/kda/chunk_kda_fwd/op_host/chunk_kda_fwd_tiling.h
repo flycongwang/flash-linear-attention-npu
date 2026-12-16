@@ -70,6 +70,7 @@ TILING_DATA_FIELD_DEF(int64_t, numChunksWorkspaceOffset);
 // L0C ping-pong switch: 1 (default) = two-slot Fixpipe overlap, 0 = baseline.
 TILING_DATA_FIELD_DEF(bool, l0cPingpong);
 TILING_DATA_FIELD_DEF(bool, splitFwdHValue);
+TILING_DATA_FIELD_DEF(bool, useTailWuUb);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(ChunkKdaFwd, ChunkKdaFwdTilingData)

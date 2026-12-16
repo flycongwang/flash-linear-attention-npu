@@ -109,6 +109,33 @@ constexpr bool KDA_ENABLE_POST_AIC_PIPELINE = true;
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
 // 计分/状态两侧共用同一份 regbase kg 实现（见 chunk_kda_fwd_regbase_kg.h）。
 using KdaRegbaseKg::ComputePostKdaKgRegbase;
+
+// One AIV owns 64 columns of both products. Reuse each broadcast for W and U
+// while preserving the ascending FP32 multiply/add order of ComputeTailWuRow.
+static __simd_vf__ inline void TailWuProducts(__ubuf__ float *arena, uint16_t rows)
+{
+    using namespace AscendC::MicroAPI;
+    constexpr uint32_t plane = KDA_SOLVE_MATRIX_ELEMENTS;
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    for (uint16_t row = 0; row < rows; ++row) {
+        RegTensor<float> w, u;
+        Duplicate(w, 0.0f, mask);
+        Duplicate(u, 0.0f, mask);
+        const uint32_t offset = row * KDA_SOLVE_BT;
+        for (uint16_t j = 0; j < rows; ++j) {
+            RegTensor<float> weight, wSeed, uSeed;
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(weight, arena + offset + j);
+            LoadAlign<float, LoadDist::DIST_NORM>(wSeed, arena + plane + j * KDA_SOLVE_BT);
+            LoadAlign<float, LoadDist::DIST_NORM>(uSeed, arena + 2 * plane + j * KDA_SOLVE_BT);
+            Mul(wSeed, wSeed, weight, mask);
+            Mul(uSeed, uSeed, weight, mask);
+            Add(w, w, wSeed, mask);
+            Add(u, u, uSeed, mask);
+        }
+        StoreAlign(arena + 3 * plane + offset, w, mask);
+        StoreAlign(arena + 4 * plane + offset, u, mask);
+    }
+}
 #endif
 
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
@@ -247,6 +274,7 @@ public:
         isVarLen_ = tiling.isVarLen;
         inputSequenceMajor_ = tiling.inputSequenceMajor;
         usedCoreNum_ = tiling.postWuUsedCoreNum;
+        useTailWuUb_ = tiling.useTailWuUb;
         if ASCEND_IS_AIV {
             uint64_t subBlockNum = static_cast<uint64_t>(GetSubBlockNum());
             solveCoreIdx_ = subBlockNum == 0 ? 0 : static_cast<uint64_t>(GetBlockIdx()) / subBlockNum;
@@ -1444,6 +1472,51 @@ private:
         StoreFloatRow(dst, dstBase, acc, dim);
     }
 
+    __aicore__ inline void ComputeTailWuUb(uint64_t b, uint64_t hv, uint64_t start,
+                                          uint16_t rows, uint64_t subBlockIdx)
+    {
+        constexpr uint32_t plane = KDA_SOLVE_MATRIX_ELEMENTS;
+        constexpr uint32_t typedBase = 5 * plane * sizeof(float) / sizeof(T);
+        static_assert(sizeof(T) == 2 && (typedBase + 3 * plane) * sizeof(T) <=
+                      KDA_VEC_ARENA_ELEMENTS * sizeof(float), "Post-WU tail exceeds vector arena");
+        LocalTensor<float> arena = vecBuf_.Get<float>();
+        LocalTensor<T> akk = vecBuf_.Get<T>()[typedBase];
+        LocalTensor<T> w = vecBuf_.Get<T>()[typedBase + plane];
+        LocalTensor<T> u = vecBuf_.Get<T>()[typedBase + 2 * plane];
+        const uint32_t count = rows * KDA_SOLVE_BT;
+        const uint64_t offset = KVOffset(b, hv, start, subBlockIdx * KDA_SOLVE_BT, K_);
+
+        // Snapshot this AIV's entire slice before overwriting the aliased W seed.
+        CopyVectorIn(akk, preparedAqk_, AOffset(b, hv, start, 0), count);
+        CopyRowsIn(w, preparedQG_, offset, rows, KDA_SOLVE_BT, K_);
+        CopyRowsIn(u, propagatedVNew_, offset, rows, KDA_SOLVE_BT, V_);
+        SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
+        WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_);
+        Cast(arena, akk, RoundMode::CAST_NONE, count);
+        Cast(arena[plane], w, RoundMode::CAST_NONE, count);
+        Cast(arena[2 * plane], u, RoundMode::CAST_NONE, count);
+        PipeBarrier<PIPE_V>();
+        TailWuProducts((__ubuf__ float *)arena.GetPhyAddr(), rows);
+        PipeBarrier<PIPE_V>();
+
+        LocalTensor<float> wOut = arena[3 * plane];
+        LocalTensor<float> uOut = arena[4 * plane];
+        ClampFp32ToOutputType(wOut, count);
+        ClampFp32ToOutputType(uOut, count);
+        Cast(w, wOut, RoundMode::CAST_RINT, count);
+        Cast(u, uOut, RoundMode::CAST_RINT, count);
+        SetFlag<HardEvent::V_MTE3>(vToMte3Event_);
+        WaitFlag<HardEvent::V_MTE3>(vToMte3Event_);
+        constexpr uint32_t sliceBytes = KDA_SOLVE_BT * sizeof(T);
+        DataCopyExtParams outParams{rows, sliceBytes, 0, sliceBytes, 0};
+        DataCopyPad(w_[offset], w, outParams);
+        DataCopyPad(u_[offset], u, outParams);
+        SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Event_);
+        WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2Event_);
+        SetFlag<HardEvent::MTE3_V>(mte3ToVEvent_);
+        WaitFlag<HardEvent::MTE3_V>(mte3ToVEvent_);
+    }
+
     __aicore__ inline void ComputeTailWuVector(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t start,
                                                uint64_t curT, uint64_t subBlockIdx, uint64_t subBlockNum)
     {
@@ -1634,7 +1707,11 @@ private:
         }
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
         if (curT < BT_) {
-            ComputeTailWuVector(b, hv, chunkIdx, start, curT, subBlockIdx, subBlockNum);
+            if (useTailWuUb_ && subBlockNum == 2) {
+                ComputeTailWuUb(b, hv, start, static_cast<uint16_t>(curT), subBlockIdx);
+            } else {
+                ComputeTailWuVector(b, hv, chunkIdx, start, curT, subBlockIdx, subBlockNum);
+            }
             CopyScratchWAndFinalizeKg(
                 b, h, hv, chunkIdx, start, curT, subBlockIdx, subBlockNum);
             return;
@@ -1918,6 +1995,7 @@ private:
     bool isAivOnly_ = false;
     bool inputSequenceMajor_ = false;
     uint64_t usedCoreNum_ = 1;
+    bool useTailWuUb_ = false;
     uint64_t solveCoreIdx_ = 0;
     __gm__ int64_t *chunkIndicesAddr_ = nullptr;
     __gm__ int64_t *cuSeqlensAddr_ = nullptr;

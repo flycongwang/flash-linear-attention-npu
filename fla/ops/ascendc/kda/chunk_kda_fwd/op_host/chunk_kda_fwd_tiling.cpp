@@ -38,6 +38,7 @@ constexpr size_t ATTR_LOWER_BOUND_IDX = 4;
 constexpr size_t ATTR_USE_GATE_IDX = 5;
 constexpr size_t ATTR_STAGE_IDX = 7;
 constexpr int64_t KDA_STAGE_FULL = -1;
+constexpr int64_t KDA_STAGE_POST_WU = 1;
 constexpr int64_t KDA_STAGE_FWD_H = 2;
 constexpr int64_t KDA_STAGE_FINALIZE = 3;
 
@@ -397,6 +398,15 @@ ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *context)
         shape.vHeads <= (blockDim / 2) / seqNum &&
         splitValueEnv != nullptr && std::strcmp(splitValueEnv, "1") == 0;
     tiling.set_splitFwdHValue(splitFwdHValue);
+    const char *tailWuEnv = std::getenv("FLA_KDA_TAIL_WU");
+    const bool useTailWuUb = isAscend950 && useChunk64K128V128Template &&
+        (stage == KDA_STAGE_FULL || stage == KDA_STAGE_POST_WU) &&
+        (isVarLen || shape.seqlen % chunkSize != 0) &&
+        tailWuEnv != nullptr && std::strcmp(tailWuEnv, "1") == 0;
+    tiling.set_useTailWuUb(useTailWuUb);
+    if (stage == KDA_STAGE_FULL || stage == KDA_STAGE_POST_WU) {
+        OP_LOGD(context->GetNodeName(), "PostWu useTailWuUb=%d", static_cast<int>(useTailWuUb));
+    }
     if (stage == KDA_STAGE_FWD_H) {
         OP_LOGD(context->GetNodeName(), "FwdH splitFwdHValue=%d", static_cast<int>(splitFwdHValue));
     }
