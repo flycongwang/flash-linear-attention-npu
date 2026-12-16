@@ -20,6 +20,7 @@
 #include "register/op_def_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling_base/tiling_templates_registry.h"
+#include <cstdlib>
 #include <cstring>
 
 namespace optiling {
@@ -204,6 +205,12 @@ ge::graphStatus RecurrentKdaTiling::DoOpTiling()
     OP_CHECK_IF(CalUbSize() != ge::GRAPH_SUCCESS, OP_LOGE(inputParams_.opName, "CalUbSize failed."),
                 return ge::GRAPH_FAILED);
 
+    if (compileInfo_.isA5 && tilingData_.useQkL2norm == 1 && tilingData_.dk == RKDA_FUSED_REDUCE_K) {
+        const char *batchNorm = std::getenv("FLA_RKDA_BATCH_NORM");
+        if (batchNorm != nullptr && std::strcmp(batchNorm, "1") == 0) {
+            tilingData_.useQkL2norm = RecurrentKda::RKDA_BATCH_QK_NORM;
+        }
+    }
     PrintTilingData();
     return ge::GRAPH_SUCCESS;
 }

@@ -94,7 +94,7 @@ public:
         hasAcceptedTokens_ = (tilingData->hasAcceptedTokens == 1);
         hasALog_ = (tilingData->hasALog == 1);
         hasDtBias_ = (tilingData->hasDtBias == 1);
-        useQkL2norm_ = (tilingData->useQkL2norm == 1);
+        qkNormMode_ = tilingData->useQkL2norm;
         useGateInKernel_ = (tilingData->useGateInKernel == 1);
         useBetaSigmoid_ = (tilingData->useBetaSigmoid == 1);
         allowNegEigval_ = (tilingData->allowNegEigval == 1);
@@ -521,6 +521,37 @@ private:
         }
     }
 
+    __aicore__ inline void ComputeRowNorms(LocalTensor<float> &tensor, LocalTensor<float> &norms, uint32_t rows)
+    {
+        // Before the first state dequeue, broadTmpInUb can hold vStep (>= MAX_MTP) rows.
+        Mul(broadTmpInUb, tensor, tensor, rows * alignK_);
+        PipeBarrier<PIPE_V>();
+        ReduceSumDispatch(norms, broadTmpInUb, rows);
+        PipeBarrier<PIPE_V>();
+        Sqrt(norms, norms, rows);
+    }
+
+    __aicore__ inline void NormalizeQkBatch(uint32_t rows)
+    {
+        // Both scratch vectors are dead until the recurrence. Keep the scalar reciprocal
+        // and the separate Q scaling so the rounding order matches NormalizeRows.
+        ComputeRowNorms(qInUb, deltaInUb, rows);
+        ComputeRowNorms(kInUb, attnInUb, rows);
+        SyncVToS();
+        for (uint32_t row = 0; row < rows; ++row) {
+            const float qNorm = deltaInUb.GetValue(row);
+            const float kNorm = attnInUb.GetValue(row);
+            const uint32_t offset = row * alignK_;
+            if (qNorm > 0.0f) {
+                Muls(qInUb[offset], qInUb[offset], 1.0f / qNorm, alignK_);
+            }
+            if (kNorm > 0.0f) {
+                Muls(kInUb[offset], kInUb[offset], 1.0f / kNorm, alignK_);
+            }
+        }
+        PipeBarrier<PIPE_V>();
+    }
+
     __aicore__ inline void ApplyGateInKernel(uint64_t head, int32_t seqLen)
     {
         uint32_t total = static_cast<uint32_t>(seqLen) * alignK_;
@@ -629,7 +660,9 @@ private:
         Cast(kInUb, kLocal, AscendC::RoundMode::CAST_NONE, alignK_ * seqLen);
         Cast(vInUb, vLocal, AscendC::RoundMode::CAST_NONE, alignV_ * seqLen);
         AscendC::PipeBarrier<PIPE_V>();
-        if (useQkL2norm_) {
+        if (qkNormMode_ == RKDA_BATCH_QK_NORM) {
+            NormalizeQkBatch(static_cast<uint32_t>(seqLen));
+        } else if (qkNormMode_ == 1) {
             NormalizeRows(qInUb, seqLen);
             NormalizeRows(kInUb, seqLen);
         }
@@ -1350,7 +1383,7 @@ private:
     bool hasAcceptedTokens_;
     bool hasALog_;
     bool hasDtBias_;
-    bool useQkL2norm_;
+    uint32_t qkNormMode_;
     bool useGateInKernel_;
     bool useBetaSigmoid_;
     bool allowNegEigval_;

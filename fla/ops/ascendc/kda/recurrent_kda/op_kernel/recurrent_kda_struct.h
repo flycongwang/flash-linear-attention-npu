@@ -19,6 +19,9 @@
 
 namespace RecurrentKda {
 
+// Private useQkL2norm mode. Keep the public attribute boolean and the tiling layout unchanged.
+constexpr uint32_t RKDA_BATCH_QK_NORM = 2;
+
 #pragma pack(push, 8)
 struct alignas(8) RecurrentKdaTilingData {
     uint32_t vectorCoreNum;
