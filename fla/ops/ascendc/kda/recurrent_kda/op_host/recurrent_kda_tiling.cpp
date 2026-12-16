@@ -22,6 +22,7 @@
 #include "tiling_base/tiling_templates_registry.h"
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace optiling {
 
@@ -74,6 +75,24 @@ void RecurrentKdaTiling::InitCompileInfo()
 }
 
 namespace {
+// Use extra AIVs only when all slices of all heads fit in one wave.
+uint32_t SelectValueSlices(const RecurrentKdaTilingData &tiling, uint64_t aivNum)
+{
+    const uint64_t tasks = static_cast<uint64_t>(tiling.b) * tiling.nv;
+    if (tasks == 0 || tasks > aivNum / 2 || tiling.dk != RKDA_FUSED_REDUCE_K ||
+        (tiling.dv != 128 && tiling.dv != 256)) {
+        return 1;
+    }
+    const char *split = std::getenv("FLA_RKDA_V_SPLIT");
+    if (split != nullptr && std::strcmp(split, "1") != 0) {
+        return 1;
+    }
+    const uint32_t slices = tasks <= aivNum / 4 ? 4 : 2;
+    // A narrower copy increases the source gap for strided V views.
+    const uint64_t gap = tiling.valueTokenStride - tiling.dv / slices;
+    return gap <= std::numeric_limits<uint32_t>::max() / sizeof(uint16_t) ? slices : 1;
+}
+
 void CopyOptionalOriginShape(gert::TilingContext *context, size_t index, gert::Shape &dst)
 {
     auto shape = context->GetOptionalInputShape(index);
@@ -210,6 +229,11 @@ ge::graphStatus RecurrentKdaTiling::DoOpTiling()
         if (batchNorm != nullptr && std::strcmp(batchNorm, "1") == 0) {
             tilingData_.useQkL2norm = RecurrentKda::RKDA_BATCH_QK_NORM;
         }
+    }
+    if (compileInfo_.isA5) {
+        const uint32_t slices = SelectValueSlices(tilingData_, compileInfo_.aivNum);
+        tilingData_.vectorCoreNum *= slices;
+        OP_LOGD(context_->GetNodeName(), "valueSlices: [%u]", slices);
     }
     PrintTilingData();
     return ge::GRAPH_SUCCESS;

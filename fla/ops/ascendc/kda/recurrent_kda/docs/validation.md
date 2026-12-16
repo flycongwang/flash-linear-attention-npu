@@ -81,3 +81,16 @@ RecurrentKda 的 Task Duration(us)，结合 MTE3 字节数检查写回下降。�
 宿主机 Clang C++17 + ASan/UBSan 提取实际 ProcessHead，模拟队列和搬运，1,344 组
 覆盖 L=1–8、两种 V、七种 vStep、深度 1/2、保存开关及无索引、独立槽、重复槽。
 输出各写一次、末态与逐步写参考一致、队列排空。未模拟设备并发和状态转置指令。
+
+## A5 低并发 V 切分
+
+基线为 7a772d0f。固定 FLA_RKDA_BATCH_NORM=0，分别在独立进程设置
+FLA_RKDA_V_SPLIT=0、1、0，按上文 5+10 口径测 B/C/D、V256，A 作为不切分对照。
+检查日志 valueSlices 和 vectorCoreNum。比较全部有效 token、状态池以及空段和未命中槽。
+另测两片、四片、非连续 QKV/state、K-first/V-first、单步和混合长度。关注重复的
+Q/K 与 gate 读取是否抵消收益。编译、NPU 精度和 msprof 待验证。
+
+宿主机提取 SelectValueSlices、InitValueSlice 和 ProcessHead 运行 Clang C++17
+ASan/UBSan 模拟。245,760 组分派覆盖核数、序列数、HV、V、开关和源步长上界。
+4,032 组调度检查覆盖 1/2/4 片、段长 1–8 和单槽/多槽写回，检查片区互斥、有效
+attention 写覆盖、末态与队列排空，均通过。模拟不包含真实 DMA、转置或设备事件。

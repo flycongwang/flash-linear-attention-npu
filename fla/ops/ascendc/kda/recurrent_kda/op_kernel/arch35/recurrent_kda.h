@@ -70,7 +70,8 @@ public:
         NK_ = tilingData->nk;
         realK_ = tilingData->dk;
         NV_ = tilingData->nv;
-        realV_ = tilingData->dv;
+        fullV_ = tilingData->dv;
+        realV_ = fullV_;
         stateCapacity_ = tilingData->sBlockNum;
         queryTokenStride_ = tilingData->queryTokenStride;
         queryHeadStride_ = tilingData->queryHeadStride;
@@ -127,9 +128,26 @@ public:
         if (blockIdx >= blockDim) {
             return;
         }
+        InitValueSlice(blockDim);
         pipe_ = pipe;
         SetGlobalTensors(initParams);
         InitLocalBuffers();
+    }
+
+    __aicore__ inline void InitValueSlice(uint64_t blockDim)
+    {
+        const uint64_t tasks = static_cast<uint64_t>(B_) * NV_;
+        if (blockDim <= tasks || (blockDim != 2 * tasks && blockDim != 4 * tasks)) {
+            return;
+        }
+        // The host launches a single wave. Remap to the logical head before
+        // looking up sequence metadata, keeping the original GM row strides.
+        const uint32_t slices = blockDim == 4 * tasks ? 4 : 2;
+        realV_ = fullV_ / slices;
+        vBase_ = (blockIdx % slices) * realV_;
+        blockIdx /= slices;
+        alignV_ = realV_;
+        vStep_ = vStep_ < realV_ ? vStep_ : realV_;
     }
 
     __aicore__ inline void SetGlobalTensors(const RKDAInitParams &initParams)
@@ -283,7 +301,7 @@ public:
             return;
         }
         uint64_t taskIdx = blockIdx;
-        uint64_t taskNum = B_ * NV_;
+        uint64_t taskNum = static_cast<uint64_t>(B_) * NV_;
         uint64_t taskStride = GetBlockNum();
         RKDATaskInfo currentTask{};
         RKDATaskInfo nextTask{};
@@ -641,7 +659,7 @@ private:
 
         DataCopyPad(qLocal, queryGm_[qOffset], qInParams, qkPadParams);
         DataCopyPad(kLocal, keyGm_[kOffset], kInParams, qkPadParams);
-        DataCopyPad(vLocal, valueGm_[vOffset], vInParams, vPadParams);
+        DataCopyPad(vLocal, valueGm_[vOffset + vBase_], vInParams, vPadParams);
         qInQueue_.EnQue<inType>(qLocal);
         kInQueue_.EnQue<inType>(kLocal);
         vInQueue_.EnQue<inType>(vLocal);
@@ -741,14 +759,14 @@ private:
         LocalTensor<stateType> stateLocal = stateInQueue_.AllocTensor<stateType>();
         if (stateVFirst_) {
             uint64_t stateOffset =
-                stateInStride0_ * stateSlot + stateInStride1_ * head + stateInStride2_ * vOffset;
+                stateInStride0_ * stateSlot + stateInStride1_ * head + stateInStride2_ * (vBase_ + vOffset);
             DataCopyExtParams stateInParams{static_cast<uint16_t>(curSingleV),
                                             static_cast<uint16_t>(realK_ * sizeof(stateType)), 0, 0, 0};
             DataCopyPadExtParams<stateType> padParams{true, 0, static_cast<uint8_t>(alignK_ - realK_), 0};
             DataCopyPad(stateLocal, initStateGm_[stateOffset], stateInParams, padParams);
         } else {
             uint64_t stateOffset = stateInStride0_ * stateSlot + stateInStride1_ * head +
-                                   stateInStride3_ * vOffset;
+                                   stateInStride3_ * (vBase_ + vOffset);
             int64_t srcStride = static_cast<int64_t>(
                 (stateInStride2_ - curSingleV) * sizeof(stateType));
             int64_t dstStride = static_cast<int64_t>(
@@ -1119,7 +1137,7 @@ private:
         LocalTensor<stateType> stateOutLocal = stateOutQueue_.DeQue<stateType>();
         if (stateVFirst_) {
             uint64_t stateOffset =
-                stateOutStride0_ * stateSlot + stateOutStride1_ * head + stateOutStride2_ * vOffset;
+                stateOutStride0_ * stateSlot + stateOutStride1_ * head + stateOutStride2_ * (vBase_ + vOffset);
             DataCopyParams stateOutParams{static_cast<uint16_t>(curSingleV),
                                           static_cast<uint16_t>(realK_ * sizeof(stateType)), 0, 0};
             DataCopyPad(finalStateGm_[stateOffset], stateOutLocal, stateOutParams);
@@ -1128,7 +1146,7 @@ private:
             TransposeVFirstToKFirst(stateTransposeLocal, stateOutLocal, curSingleV);
             SyncVToMte3();
             uint64_t stateOffset = stateOutStride0_ * stateSlot + stateOutStride1_ * head +
-                                   stateOutStride3_ * vOffset;
+                                   stateOutStride3_ * (vBase_ + vOffset);
             int64_t srcStride = static_cast<int64_t>(
                 (vStep_ - curSingleV) * sizeof(stateType) / DATA_BLOCK_BYTES);
             int64_t dstStride = static_cast<int64_t>(
@@ -1254,7 +1272,7 @@ private:
                 uint64_t betaOffset = static_cast<uint64_t>(seq_i - seq0);
                 uint64_t curQKOffset = static_cast<uint64_t>(seq_i - seq0) * alignK_;
                 uint64_t curVOffset = static_cast<uint64_t>(seq_i - seq0) * alignV_ + v_i;
-                uint64_t attnOffset = (static_cast<uint64_t>(seq_i) * NV_ + head_i) * realV_ + v_i;
+                uint64_t attnOffset = (static_cast<uint64_t>(seq_i) * NV_ + head_i) * fullV_ + vBase_ + v_i;
                 // Without explicit slots every step targets batchIdx. The recurrence
                 // consumes FP32 stateInUb, so only the last snapshot is observable.
                 const bool writeState = shouldStoreState_ && (hasSsmStateIndices_ || seq_i + 1 == seq1);
@@ -1354,7 +1372,9 @@ private:
     uint32_t realK_;
     uint32_t NV_;
     uint32_t alignV_;
-    uint32_t realV_;
+    uint32_t fullV_;
+    uint32_t vBase_ = 0;
+    uint32_t realV_; // Width owned by this AIV.
     uint32_t stateCapacity_;
     uint32_t ssmStateStride_;
     uint64_t queryTokenStride_;
