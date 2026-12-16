@@ -69,3 +69,15 @@ for test in A tail63; do
     done
 done
 ```
+
+## A5 单槽写回
+
+与 af9eef9c 对照，关闭归一化实验。检查 ProcessHead 每个 V 片的末步与 Compute 中的
+stateOutQueue 入队条件相同，且初始状态预取与全部 attention 写回次数不变。
+板上待比较 A/B/C/D 与 V256 的全部输出，另测单 token、空段、索引换槽和连续重复槽，
+两种状态布局、状态 dtype、队列深度以及不请求状态的路径。按上文 5+10 口径记录
+RecurrentKda 的 Task Duration(us)，结合 MTE3 字节数检查写回下降。尚无设备结果。
+
+宿主机 Clang C++17 + ASan/UBSan 提取实际 ProcessHead，模拟队列和搬运，1,344 组
+覆盖 L=1–8、两种 V、七种 vStep、深度 1/2、保存开关及无索引、独立槽、重复槽。
+输出各写一次、末态与逐步写参考一致、队列排空。未模拟设备并发和状态转置指令。

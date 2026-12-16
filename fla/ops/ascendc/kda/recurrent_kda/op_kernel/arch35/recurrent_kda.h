@@ -1064,7 +1064,7 @@ private:
     }
 
     __aicore__ inline void Compute(uint32_t curSingleV, uint64_t curQKOffset,
-                                   uint64_t curVOffset, uint64_t betaOffset)
+                                   uint64_t curVOffset, uint64_t betaOffset, bool writeState)
     {
         if (alignK_ == TWO_V_LENGTH) {
             DecayMatVecReduce128(stateInUb, gateInUb[curQKOffset],
@@ -1092,7 +1092,7 @@ private:
             ReduceSumDispatch(attnInUb, broadTmpInUb, curSingleV);
         }
         LocalTensor<outType> attnOutLocal = attnOutQueue_.AllocTensor<outType>();
-        if (shouldStoreState_) {
+        if (writeState) {
             LocalTensor<stateType> stateOutLocal = stateOutQueue_.AllocTensor<stateType>();
             if constexpr (std::is_same<stateType, float32_t>()) {
                 DataCopy(stateOutLocal, stateInUb, alignK_ * curSingleV);
@@ -1255,12 +1255,13 @@ private:
                 uint64_t curQKOffset = static_cast<uint64_t>(seq_i - seq0) * alignK_;
                 uint64_t curVOffset = static_cast<uint64_t>(seq_i - seq0) * alignV_ + v_i;
                 uint64_t attnOffset = (static_cast<uint64_t>(seq_i) * NV_ + head_i) * realV_ + v_i;
-                uint64_t curStateSlot = StateSlotForToken(batchIdx, seq0, seq_i);
-                uint64_t curStateOutSlot = curStateSlot;
+                // Without explicit slots every step targets batchIdx. The recurrence
+                // consumes FP32 stateInUb, so only the last snapshot is observable.
+                const bool writeState = shouldStoreState_ && (hasSsmStateIndices_ || seq_i + 1 == seq1);
                 if (alignK_ != TWO_V_LENGTH) {
                     beta_ = LoadBeta(betaOffset);
                 }
-                Compute(curSingleV, curQKOffset, curVOffset, betaOffset);
+                Compute(curSingleV, curQKOffset, curVOffset, betaOffset, writeState);
                 if (attnOutBufferNum_ == BUFFER_NUM) {
                     CopyOutAttn(attnOffset, curSingleV);
                 } else {
@@ -1270,7 +1271,8 @@ private:
                     pendingAttnOffset = attnOffset;
                     hasPendingAttn = true;
                 }
-                if (shouldStoreState_) {
+                if (writeState) {
+                    const uint64_t curStateOutSlot = StateSlotForToken(batchIdx, seq0, seq_i);
                     if (stateOutBufferNum_ == BUFFER_NUM) {
                         CopyOutState(curStateOutSlot, head_i, v_i, curSingleV);
                     } else {
