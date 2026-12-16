@@ -41,3 +41,30 @@ tiling 日志。计时使用 `0 → 1 → 0`，固定其他环境变量、输入
    独立 GDN FwdH 回归共用路径。
 
 设备编译、NPU 精度与性能待验收。
+
+## A5 V1 Post-WU 尾块驻留实验
+
+基线 `kernel_perf_improve@ba1af415`。macOS 缺少 Linux /proc/cpuinfo、CANN 和 ATK，
+暂无本版本实机基线，候选默认关闭，待实测及确认。开发参考 CHUNK_DEPENDENT V1
+（a14961e9），本次只涉及递推前的独立 Post-WU，不改变跨 chunk 同步。
+
+| 模型 case | 轮次 / 状态 | 触发证据或预计关键路径 | 结构决策或候选与唯一主要变量 | 精度结果 | 性能前后值 | 瓶颈变化 | 依据或结论 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| V1 尾块，含 #440 的 63 行 | 待实测 | ComputeTailWuRow 反复取种子并逐项同步 | AIV 按列驻留 W/U 种子 | 待测 | 待测 | 检查 MTE2 和 Scalar | 满块和 V2 不变 |
+
+地址与生命周期见 [设计方案](design.md#a5-post-wu-尾块驻留)。实验开关为 `FLA_KDA_TAIL_WU`。
+
+宿主机将 `ComputeTailWuUb`、`TailWuProducts`、实际偏移和二维读取函数提取后用
+Clang C++17、ASan 和 UBSan 编译。以同步 CPU 实现模拟 VF 和搬运，252 组覆盖
+L=1–63、FP16/BF16、两种 AIV 先后顺序、非零 batch/head/start、W 原位写以及
+Akk 无效列填 NaN。与原倒序 W、独立 U 逐位一致。模拟无法证明设备异步流水和时延。
+
+- 每个尾块两路合计的种子读取量由 512L² 降至 512L 字节。Akk 读取宽度、
+  两路写回步长及短尾开销需用设备数据核对。按上文相同口径实测 Post-WU 和 V1 总和，
+  不把满块 E/F/G 的回归结果算作尾块收益。对照 1、15、16、31、32、63 行和混合长短段，
+  比较 w、u、v_new、h、attn_out、final_state，执行 ATK accuracy/all 及 #440 确定性回归。
+
+构建、安装、开关核对、逐位对照和 msprof 采集共用
+[A5 两项实验的复现入口](../../recurrent_kda/docs/validation.md#a5-两项实验的复现入口)。
+`python scripts/kda_a5_ab.py --profile mixed` 可单独发起 5+10 次 V1 混合尾块调用。
+脚本默认比较模式自动切换开关，profile 模式使用进程外部设置的 `FLA_KDA_TAIL_WU`。
