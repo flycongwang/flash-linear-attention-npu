@@ -19,6 +19,8 @@ DECODE = {
     "V256": (1, 8, 2, 6, 256),
     "zero": (1, 1, 2, 4, 128),
     "vfirst": (1, 8, 2, 6, 128),
+    "slots": (1, 8, 2, 4, 256),
+    "two_way": (1, 4, 4, 16, 128),
 }
 # V1 only. Include a full-chunk control and a mixed sequence with two tails.
 PREFILL = {
@@ -30,6 +32,12 @@ PREFILL = {
     "mixed": [0, 95, 127],
     "full": [0, 128],
 }
+# No cu_seqlens. Stay below the Stable launcher's V2 work threshold.
+DENSE = {
+    "dense": (1, 1024, 8, 96, 128),
+    "dense_save": (2, 320, 2, 4, 128),
+}
+CASES = [*DECODE, *PREFILL, *DENSE]
 
 
 def make_inputs(torch, name, device):
@@ -37,6 +45,8 @@ def make_inputs(torch, name, device):
     decode = name in DECODE
     if decode:
         b, t, hk, hv, v = DECODE[name]
+    elif name in DENSE:
+        b, t, hk, hv, v = DENSE[name]
     else:
         b, t, hk, hv, v = 1, PREFILL[name][-1], 2, 96 if name == "tail63" else 4, 128
     dtype = torch.float16 if name == "fp16" else torch.bfloat16
@@ -61,8 +71,17 @@ def make_inputs(torch, name, device):
         inputs.update(initial_state=state.bfloat16() if name == "C" else state,
                       state_v_first=name == "vfirst", inplace_final_state=True,
                       use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True)
-    else:
+        if name == "slots":
+            # Two live sequences, one empty sequence and two untouched slots.
+            inputs.update(initial_state=torch.randn(6, hv, 128, v, generator=gen) * 0.1,
+                          cu_seqlens=torch.tensor([0, 3, 3, 8], dtype=torch.int64),
+                          ssm_state_indices=torch.tensor([0, 1, 1, 2, 2, 3, 2, 3], dtype=torch.int32),
+                          use_qk_l2norm_in_kernel=False)
+    elif name in PREFILL:
         inputs.update(cu_seqlens=PREFILL[name], disable_recompute=True)
+    elif name == "dense_save":
+        inputs.update(initial_state=torch.randn(b, hv, 128, v, generator=gen) * 0.1,
+                      disable_recompute=True)
     inputs["A_log"] = torch.empty(hv).uniform_(0, 0.6, generator=gen)
     inputs["dt_bias"] = torch.empty(hv * 128).uniform_(-3, 0, generator=gen)
     return {k: x.to(device) if isinstance(x, torch.Tensor) else x for k, x in inputs.items()}
@@ -77,7 +96,7 @@ def run_device(args):
     if "950" not in torch.npu.get_device_name(args.device):
         raise RuntimeError("This comparison requires Ascend 950")
     results = {}
-    for name in ([args.profile] if args.profile else [*DECODE, *PREFILL]):
+    for name in ([args.profile] if args.profile else CASES):
         op = npu_recurrent_kda if name in DECODE else npu_chunk_kda_fwd
         inputs = make_inputs(torch, name, f"npu:{args.device}")
         # Prepare independent copies before profiling because decode mutates state.
@@ -92,6 +111,17 @@ def run_device(args):
                 torch.npu.synchronize()
         torch.npu.synchronize()
         if not args.profile:
+            if name in DECODE and "ssm_state_indices" not in inputs:
+                # Explicit repeated slots retain the old per-step write path.
+                # Use the same starting pool as the implicit-slot invocation.
+                b, t = DECODE[name][:2]
+                slots = torch.arange(b, dtype=torch.int32).repeat_interleave(t)
+                reference = op(**dict(inputs, initial_state=inputs["initial_state"].clone(),
+                                      ssm_state_indices=slots.to(inputs["q"].device)))
+                for idx in (0, 1):
+                    assert_same(torch, outputs[idx].cpu(), reference[idx].cpu(), (name, idx, "slots"))
+            elif name == "slots":
+                assert_same(torch, outputs[1][4:].cpu(), inputs["initial_state"][4:].cpu(), "unused slots")
             for idx, tensor in enumerate(outputs):
                 if tensor is None:
                     continue
@@ -103,37 +133,51 @@ def run_device(args):
         torch.save(results, args.dump)
 
 
+def assert_same(torch, x, y, key):
+    if (x.shape != y.shape or x.dtype != y.dtype
+            or not torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))):
+        raise AssertionError(f"Bitwise mismatch in {key}")
+
+
 def check(device):
     import torch
 
+    # The two new paths run by default. Enable the opt-in experiments separately
+    # so a mismatch can be attributed to one change per operator and case.
+    modes = {
+        "base": ("0", "0"),
+        "default": ("1", "0"),
+        "experimental": ("1", "1"),
+    }
     with tempfile.TemporaryDirectory() as tmp:
-        runs = []
-        for mode in ("0", "1"):
-            path = Path(tmp) / f"{mode}.pt"
-            env = dict(os.environ, FLA_RKDA_BATCH_NORM=mode, FLA_KDA_TAIL_WU=mode)
+        for label, (enabled, experimental) in modes.items():
+            path = Path(tmp) / f"{label}.pt"
+            env = dict(os.environ, FLA_RKDA_V_SPLIT=enabled, FLA_KDA_DENSE_STATE=enabled,
+                       FLA_RKDA_BATCH_NORM=experimental, FLA_KDA_TAIL_WU=experimental)
             subprocess.run([sys.executable, __file__, "--device", str(device), "--dump", str(path)],
                            env=env, check=True)
-            runs.append(torch.load(path, map_location="cpu", weights_only=True))
-    base, candidate = runs
-    if base.keys() != candidate.keys():
-        raise AssertionError("Output slots changed")
-    for case in [*DECODE, *PREFILL]:
-        required = (0, 1) if case in DECODE else (0, 1, 5, 6, 9, 10)
-        if any((case, idx) not in base for idx in required):
-            raise AssertionError(f"Missing output in {case}")
-    for key, x in base.items():
-        y = candidate[key]
-        if (x.shape != y.shape or x.dtype != y.dtype
-                or not torch.equal(x.view(torch.uint8), y.view(torch.uint8))):
-            raise AssertionError(f"Bitwise mismatch in {key}")
-    print(f"Bitwise match for {len(base)} tensors. Confirm tiling selection in device logs.")
+            result = torch.load(path, map_location="cpu", weights_only=True)
+            if label == "base":
+                base = result
+                for case in CASES:
+                    required = (0, 1) if case in DECODE else (0, 1, 3, 4)
+                    if case in PREFILL or case == "dense_save":
+                        required = tuple(range(11))
+                    if any((case, idx) not in base for idx in required):
+                        raise AssertionError(f"Missing output in {case}")
+                continue
+            if base.keys() != result.keys():
+                raise AssertionError(f"{label} output slots changed")
+            for key, x in base.items():
+                assert_same(torch, x, result[key], (label, *key))
+            print(f"{label}: bitwise match for {len(base)} tensors. Confirm tiling selection in device logs.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--profile", choices=[*DECODE, *PREFILL])
+    mode.add_argument("--profile", choices=CASES)
     mode.add_argument("--dump", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.dump or args.profile:

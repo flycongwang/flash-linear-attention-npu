@@ -65,7 +65,7 @@ Akk 无效列填 NaN。与原倒序 W、独立 U 逐位一致。模拟无法证�
   比较 w、u、v_new、h、attn_out、final_state，执行 ATK accuracy/all 及 #440 确定性回归。
 
 构建、安装、开关核对、逐位对照和 msprof 采集共用
-[A5 两项实验的复现入口](../../recurrent_kda/docs/validation.md#a5-两项实验的复现入口)。
+[A5 复现入口](../../recurrent_kda/docs/validation.md#a5-复现入口)。
 `python scripts/kda_a5_ab.py --profile mixed` 可单独发起 5+10 次 V1 混合尾块调用。
 脚本默认比较模式自动切换开关，profile 模式使用进程外部设置的 `FLA_KDA_TAIL_WU`。
 
