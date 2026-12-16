@@ -351,6 +351,13 @@ ge::graphStatus Tiling4ChunkKdaFwd(gert::TilingContext *context)
     tiling.set_fusePostWu(arch35Options.fusePostWu);
     tiling.set_fusePostWuIntoFwdH(arch35Options.fusePostWuIntoFwdH);
     tiling.set_useDenseFwdH(arch35Options.useDenseFwdH);
+    bool inplaceDenseState = false;
+    if (arch35Options.useDenseFwdH && stage == KDA_STAGE_FULL) {
+        const char *mode = std::getenv("FLA_KDA_DENSE_STATE");
+        inplaceDenseState = mode == nullptr || std::strcmp(mode, "1") == 0;
+        OP_LOGD(context->GetNodeName(), "FwdH inplaceDenseState=%d", static_cast<int>(inplaceDenseState));
+    }
+    tiling.set_inplaceDenseState(inplaceDenseState);
     tiling.set_storeFinalState(storeFinalState);
     tiling.set_storeGk(storeGk);
     tiling.set_storeW(storeW);

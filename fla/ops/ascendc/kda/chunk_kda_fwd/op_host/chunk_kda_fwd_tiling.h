@@ -71,6 +71,7 @@ TILING_DATA_FIELD_DEF(int64_t, numChunksWorkspaceOffset);
 TILING_DATA_FIELD_DEF(bool, l0cPingpong);
 TILING_DATA_FIELD_DEF(bool, splitFwdHValue);
 TILING_DATA_FIELD_DEF(bool, useTailWuUb);
+TILING_DATA_FIELD_DEF(bool, inplaceDenseState);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(ChunkKdaFwd, ChunkKdaFwdTilingData)

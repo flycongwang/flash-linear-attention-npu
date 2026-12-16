@@ -87,6 +87,32 @@ constexpr uint32_t KDA_FWD_H_UB_VNEW_OFFSET = 96 * 1024;
 constexpr uint32_t KDA_FWD_H_UB_IO_OFFSET = 112 * 1024;
 constexpr uint32_t KDA_FWD_H_UB_GATE_OFFSET = 128 * 1024;
 
+// Each row fits in two registers. Consume both operands before updating the
+// persistent state, leaving the Fixpipe destination read-only until DIRECT_FREE.
+static __simd_vf__ inline void UpdateDenseStateInPlace(
+    __ubuf__ float *state, __ubuf__ float *update, __ubuf__ float *gate)
+{
+    using namespace AscendC::MicroAPI;
+    static_assert(KDA_FWD_H_DIM == 2 * AscendC::VECTOR_REG_WIDTH / sizeof(float),
+                  "Dense FwdH requires two FP32 registers per row");
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    for (uint16_t row = 0; row < KDA_FWD_H_SUB_DIM; ++row) {
+        const uint32_t offset = row * KDA_FWD_H_DIM;
+        RegTensor<float> scale, even, odd, updateEven, updateOdd;
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, gate + row);
+        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(even, odd, state + offset);
+        LoadAlign<float, LoadDist::DIST_DINTLV_B32>(updateEven, updateOdd, update + offset);
+        Mul(even, even, scale, mask);
+        Mul(odd, odd, scale, mask);
+        Add(even, even, updateEven, mask);
+        Add(odd, odd, updateOdd, mask);
+        // Match the original Adds(state, direct, 0), including signed zero.
+        Adds(even, even, 0.0f, mask);
+        Adds(odd, odd, 0.0f, mask);
+        StoreAlign<float, StoreDist::DIST_INTLV_B32>(state + offset, even, odd, mask);
+    }
+}
+
 template <typename T, typename GK_T, typename TilingData>
 class ChunkKdaFwdFwdH {
 public:
@@ -139,6 +165,7 @@ public:
         vnewPublishCount_[1] = 0;
         l0cWriteIndex_ = 0;
         l0cPingpong_ = tiling.l0cPingpong;
+        inplaceDenseState_ = tiling.inplaceDenseState;
     }
 
     __aicore__ inline void Process()
@@ -946,14 +973,21 @@ private:
         PipeBarrier<PIPE_V>();
         Exp(gate, gate, KDA_FWD_H_SUB_DIM);
         PipeBarrier<PIPE_V>();
-        AscendC::VF_CALL<Catlass::Epilogue::Block::detail::ApplyKGateUpdateRegbaseDualIssue<float>>(
-            reinterpret_cast<__ubuf__ float *>(direct.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float *>(gate.GetPhyAddr()),
-            static_cast<uint16_t>(KDA_FWD_H_SUB_DIM),
-            static_cast<uint16_t>(KDA_FWD_H_DIM));
-        PipeBarrier<PIPE_V>();
-        Adds(state, direct, 0.0f, KDA_FWD_H_STATE_SUB_ELEMS);
+        if (inplaceDenseState_) {
+            AscendC::VF_CALL<UpdateDenseStateInPlace>(
+                reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(direct.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(gate.GetPhyAddr()));
+        } else {
+            AscendC::VF_CALL<Catlass::Epilogue::Block::detail::ApplyKGateUpdateRegbaseDualIssue<float>>(
+                reinterpret_cast<__ubuf__ float *>(direct.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(state.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ float *>(gate.GetPhyAddr()),
+                static_cast<uint16_t>(KDA_FWD_H_SUB_DIM),
+                static_cast<uint16_t>(KDA_FWD_H_DIM));
+            PipeBarrier<PIPE_V>();
+            Adds(state, direct, 0.0f, KDA_FWD_H_STATE_SUB_ELEMS);
+        }
         PipeBarrier<PIPE_V>();
 
         SetDirectFreeAiv();
@@ -1057,6 +1091,7 @@ private:
     bool fusePostWuIntoFwdH_ = false;
     uint32_t l0cWriteIndex_ = 0;
     bool l0cPingpong_ = true;
+    bool inplaceDenseState_ = false;
 };
 
 } // namespace KdaForward::arch35

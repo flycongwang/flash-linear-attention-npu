@@ -68,3 +68,16 @@ Akk 无效列填 NaN。与原倒序 W、独立 U 逐位一致。模拟无法证�
 [A5 两项实验的复现入口](../../recurrent_kda/docs/validation.md#a5-两项实验的复现入口)。
 `python scripts/kda_a5_ab.py --profile mixed` 可单独发起 5+10 次 V1 混合尾块调用。
 脚本默认比较模式自动切换开关，profile 模式使用进程外部设置的 `FLA_KDA_TAIL_WU`。
+
+## A5 V1 稠密 FwdH 状态更新
+
+与 1df17543 或同包 FLA_KDA_DENSE_STATE=0 对照。确认日志 inplaceDenseState=1，
+V1 单 launch、无 cu_seqlens，覆盖仅输出、导出中间量、有无初始状态、末态开关、
+多工作轮以及多次 L1 槽回绕。对照 attention、h、v_new、final_state 和其它公开输出。
+同一输入分进程 0→1→0，预热 5 次后采 10 次 ChunkKdaFwd 的 Task Duration(us) 均值。
+关注 VEC、Fixpipe 等待和寄存器溢出，另测 V1 尾块、变长和 V2 回退。板上待测。
+
+提取 UpdateDenseStateInPlace 和 tiling 分支，以 Clang C++17、ASan、UBSan 模拟
+64 路成对读写。1,024 轮连续 FP32 更新与分步乘、加、加零的参考逐位一致，
+含零门、单位门、负零和极小值。检查 direct 只读。6,400 组平台、属性、stage
+及开关分派检查通过。无法代替设备 VF 编译和真实跨核时序检查。

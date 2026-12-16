@@ -103,6 +103,26 @@ h_next = exp2(gk_last) * h_prev + kg^T @ v_new
 arch35 路径复用与 `ChunkGatedDeltaRuleFwdH` 相同的数学实现；其他场景在 `ChunkKdaFwd` 内嵌
 共享 FwdH 实现。独立 GDN L0 原型继续保留给其他调用方，key-wise `gk` 固定使用 `exp2`。
 
+#### A5 V1 稠密 FwdH 原位更新
+
+仅用于 arch35、BF16、BT=64、K=V=128、无变长且整块的 useDenseFwdH 路径。
+每个工作组按原顺序处理 (batch, hv)，AIV i 独占状态行 [64i,64i+64)。
+以 B=1、T=1024、HV=96、28 个工作组为例，每头 16 个 chunk，4 轮中最后一轮有
+12 个工作组。两个 AIV 每次各更新 64×128 个 FP32 元素。
+
+- VF 在本核读取 state（UB [0,32) KiB）、direct（[48,80) KiB）和已经取指数的
+  gate（从 128 KiB 起 256 B）。按行广播 gate，以偶奇列分成两组 64 元素。
+  先读整行再写回 state，同一行之后没有其它旧值读者。direct 不再暂存更新结果。
+- 计算仍依次执行 FP32 Mul、Add 和 Adds(+0)，保留原加零操作对负零的处理。
+  不合并乘加，不更改 exp、BF16 转换、初态、H 快照、最终状态或异常值处理。
+  VF 后保留 PIPE_V，再发 DIRECT_FREE。AIC 的 Fixpipe 必须收到两侧 FREE 才能
+  复用 direct。跨核 ready/free、L1、L0、GM 和 workspace 均不变。
+- 每个 AIV 每 chunk 省去一次 direct 写和一次回读，合计 64 KiB 的 UB 访问。
+  每头每 chunk 两侧共减少 128 KiB，GM 字节不变。收益取决于状态更新在流水中的占比。
+- aclnn host 通过私有 tiling 末尾的 inplaceDenseState 选路。进程启动前设置
+  FLA_KDA_DENSE_STATE=0 可回退；未设置或 1 默认启用，其他值回退。
+  和 L0C、变长切分及尾块开关独立。V2 与独立 GDN 不使用这个 VF。
+
 #### A5 V1 FwdH 的 V 维切分
 
 `FLA_KDA_FWDH_V_SPLIT=1` 可启用变长 BF16 专用阶段的 V 切分，要求 `BT=64`、`K=V=128`，
